@@ -789,7 +789,7 @@ def main():
         "--l1_ckpt",
         default=paths.DEFAULT_L1_CKPT,
     )
-    ap.add_argument("--cache_dir", default="data/worldmodel/observer_cache_v2")
+    ap.add_argument("--cache_dir", default=paths.DEFAULT_OBSERVER_CACHE)
     ap.add_argument("--run", default="data/worldmodel/runs/observer_v2")
     ap.add_argument("--steps", type=int, default=4000)
     ap.add_argument("--window", type=int, default=48, help="48 x 5s = 240s (120s history + 120s rollout)")

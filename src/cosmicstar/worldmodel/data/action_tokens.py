@@ -34,13 +34,10 @@ import os
 import numpy as np
 
 from . import replay_actions as ra
-from ..core.paths import ABILITY_LINKS_PATH as LINKS
-from ..core.paths import RULES_DIR as RULES
-
-ENGINE_TAG_OFFSET = 1 << 32
+from ..core.constants import ENGINE_TAG_OFFSET
+from ..core.paths import ABILITY_LINKS_PATH, RULES_DIR
 
 (
-    A_PAD,
     A_CMD,
     A_REISSUE,
     A_SELECT,
@@ -53,20 +50,14 @@ ENGINE_TAG_OFFSET = 1 << 32
     A_FULFILL,
     A_CANCEL,
     A_LEAVE,
-) = range(13)
-N_ACT_KINDS = 13
-FAM_PAD, FAM_UNK, FAM_SMART, FAM_FIRST = 0, 1, 2, 3
+) = range(1, 13)
+N_ACT_KINDS = 13  # 0 = pad, 1..12 = A_CMD..A_LEAVE
+FAM_UNK, FAM_SMART, FAM_FIRST = 1, 2, 3  # 0 = pad
 N_BUTTONS = 32  # button index + 1 (0 = no ability)
-TK_NONE, TK_POINT, TK_UNIT, TK_SNAPSHOT = (
-    ra.TARGET_NONE,
-    ra.TARGET_POINT,
-    ra.TARGET_UNIT,
-    ra.TARGET_SNAPSHOT,
-)
 N_GROUPS, N_GROUP_OPS, N_REMOVE, N_SUBGROUPS = 12, 7, 5, 33  # +1 each: 0 = n/a
 BURST = 6  # loops: plain REPEATs this close to the last press are the same burst
 MAX_SELECTED = 32  # pointers kept per SELECT (the count keeps the full number)
-C_ACTION = 12  # numeric features per token (see GameActions.window)
+C_ACTION = 12  # numeric features per token
 
 TOKEN_COLS = dict(
     loop=np.int32,
@@ -100,7 +91,7 @@ TOKEN_COLS = dict(
 class ActionVocab:
     """Ability families and buttons, plus each ruleset's link tables."""
 
-    def __init__(self, links_path=LINKS, rules_dir=RULES):
+    def __init__(self, links_path=ABILITY_LINKS_PATH, rules_dir=RULES_DIR):
         self.table = json.load(open(links_path))
         fams = sorted({n for t in self.table.values() for n in t["links"].values()})
         self.family = {n: FAM_FIRST + i for i, n in enumerate(fams)}
@@ -200,11 +191,11 @@ class GameActions:
         def target(i):
             t = int(d["target"][i])
             out = dict(tkind=t)
-            if t in (TK_POINT, TK_UNIT, TK_SNAPSHOT):
+            if t in (ra.TARGET_POINT, ra.TARGET_UNIT, ra.TARGET_SNAPSHOT):
                 out.update(x=float(d["tx"][i]), y=float(d["ty"][i]))
-            if t == TK_UNIT:
+            if t == ra.TARGET_UNIT:
                 out["uid"] = uid_of(d["target_tag"][i])
-            if t == TK_SNAPSHOT:
+            if t == ra.TARGET_SNAPSHOT:
                 out["snap"], out["snap_raw"] = snap_type(d["snap_link"][i])
             return out
 
@@ -312,10 +303,10 @@ class GameActions:
                 t.update(
                     x=float(d["tx"][i]), y=float(d["ty"][i])
                 )  # a ping always has a point
-                if t["tkind"] == TK_UNIT and t.get("uid", -1) < 0:
+                if t["tkind"] == ra.TARGET_UNIT and t.get("uid", -1) < 0:
                     t["snap"], t["snap_raw"] = snap_type(d["snap_link"][i])
-                elif t["tkind"] != TK_UNIT:
-                    t["tkind"] = TK_POINT
+                elif t["tkind"] != ra.TARGET_UNIT:
+                    t["tkind"] = ra.TARGET_POINT
                 add(
                     loop=L,
                     player=p,

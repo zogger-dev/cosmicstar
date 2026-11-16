@@ -26,6 +26,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from cosmicstar.worldmodel.core.paths import BALANCE_DIR, REPLAYS_DIR, RULES_DIR  # noqa: E402
 from cosmicstar.worldmodel.data import corpus  # noqa: E402
 
 from cosmicstar.envs import wine_run_config as wrc  # noqa: E402
@@ -34,11 +35,7 @@ WINDOWS = sys.platform == "win32"
 SC2_DIR = wrc.sc2_install_dir() or r"C:\Program Files (x86)\StarCraft II"
 EDITOR = os.path.join(SC2_DIR, "Support64", "SC2Editor_x64.exe")
 LOGS = os.path.join(wrc.documents_dir(), "StarCraft II", "EditorLogs")
-REPLAYS = (
-    r"C:\Users\prade\Documents\StarCraft II\Accounts\52583725\1-S2-1-1544307\Replays\Multiplayer"
-    if WINDOWS
-    else "data/replays/my-recent-games"
-)
+REPLAYS = REPLAYS_DIR
 
 
 def editor_command(replay, out):

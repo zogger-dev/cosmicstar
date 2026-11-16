@@ -83,6 +83,7 @@ class Physics(PhysicsLossesMixin, nn.Module):
         self.larva = larva
         self.record_pos = False
         self.eval_cnts = None
+        self.eff_eval: dict[str, int] | None = None
 
     def predict_map(self, cells, cell, off, src_map):
         """Decode [BM, K, C_DYNAMIC] at sub-cell offsets `off` with f_src residual."""

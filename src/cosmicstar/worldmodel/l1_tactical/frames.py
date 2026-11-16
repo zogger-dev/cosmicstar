@@ -13,6 +13,8 @@ from torch.utils.checkpoint import checkpoint
 from ..core.constants import (
     BANK_SCALE,
     CLIFF_WALKERS,
+    C_PLY,
+    EFF_WAVES,
     ENERGY_UNIT,
     FLYING_BIT,
     GROUND,
@@ -28,19 +30,15 @@ from ..core.constants import (
     PC_KEYS,
     R_LATENT,
     SPEED_SCALE,
-    UNKNOWN_ABILITY,
 )
 from ..core.tables import Tables
-from ..data.game_store import BATCH_KEYS, C_LIVE, C_STATIC, NEUTRAL, QUEUE, RAW_NUMS, to_device
+from ..data.game_store import BATCH_KEYS, C_LIVE, C_STATIC, I, NEUTRAL, QUEUE, RAW_NUMS, to_device
 from ..nn.attention import Heads
 from ..nn.layers import FeedForward, norm_silu_mlp, small_init
 from ..nn.rope import ROPE_SHORTEST, RoPE1D, RoPE2D, cos_sin, rotate
 from . import energy as E
 
-I = {n: i for i, n in enumerate(RAW_NUMS)}
-C_PLY = 14
 MAP_WAVES = 6  # wavelengths from 4 to 256 map units
-EFF_WAVES = 6  # wavelengths from 4 to 1024 game loops
 EXTRAS = (
     "contents",
     "harvesters",
@@ -553,6 +551,9 @@ class Frames(nn.Module):
 
     def compile_parts(self):
         """Compiles the shared rotary QKV and SwiGLU kernels once across all 6 blocks."""
+        import torch._dynamo.config
+        import torch._functorch.config
+
         global _compiled_qkv_core, _compiled_out_ff, _compiled_out_ff_masked
         torch._dynamo.config.recompile_limit = 256
         torch._functorch.config.donated_buffer = False
@@ -573,7 +574,7 @@ class Frames(nn.Module):
         """Evaluates learned embeddings + light MLPs on the static ruleset tables once per
         pass (indexing exact per-game rulesets when `rs_id` is supplied) and gathers."""
         dt = _compute_dtype(self.cls_tok)
-        if rs_id is not None and hasattr(self, "all_unit_feat"):
+        if rs_id is not None:
             B, nf, R = rtype.shape
             d = self.cls_tok.shape[-1]
             n_rs = self.all_unit_feat.shape[0]
@@ -628,7 +629,7 @@ class Frames(nn.Module):
         m_flat = mask.reshape(M, R, 1).to(dt)
         c_normed = self.z_norm(c_ent_flat) * m_flat
 
-        if rs_id is not None and hasattr(self, "all_unit_feat"):
+        if rs_id is not None:
             B = rs_id.shape[0]
             nf = M // B
             ri = torch.where(rs_id >= 0, rs_id, 0).clamp(0, self.all_unit_feat.shape[0] - 1)
@@ -776,7 +777,7 @@ class Frames(nn.Module):
         eff_xy = b["eff_xy"][:, f_idx].float()
         return eff_tok, eff_mask, eff_xy
 
-    def _encode_sequence(self, b, f_idx):
+    def _encode_sequence(self, b, f_idx, return_ctx: bool = False):
         """Encodes frame indices f_idx -> (q, z, z_ply, owner, mask, p, u, u_active)."""
         f_idx = torch.as_tensor(f_idx, device=b["mask"].device)
         B, F_total, R = b["mask"].shape
@@ -793,7 +794,7 @@ class Frames(nn.Module):
 
         num = b["num"][:, f_idx]
         rs_id = b.get("ruleset_id", None)
-        if rs_id is not None and hasattr(self, "all_k_type"):
+        if rs_id is not None:
             ri = torch.where(rs_id >= 0, rs_id, 0).clamp(0, self.all_k_type.shape[0] - 1)
             kt_b = self.all_k_type[ri]  # [B, N_RAW_TYPES, 7]
             kt = torch.gather(
@@ -849,9 +850,7 @@ class Frames(nn.Module):
         pos_ent = xy_raw - center
         ckpt = self.grad_ckpt and torch.is_grad_enabled()
 
-        perc = extract_entity_perception(
-            b, f_idx, getattr(self, "is_struct_type", None)
-        )
+        perc = extract_entity_perception(b, f_idx, self.is_struct_type)
 
         def _embed_x():
             unit_c, ord_c, prod_c, _ = self.nodes(rtype, abil, prod_abil, rs_id=rs_id)
@@ -997,7 +996,7 @@ class Frames(nn.Module):
         u, u_active, q_changed = self._encode_commands(
             b, f_idx, abil, prod_abil, ord_reg, owner, mask, return_changed=True
         )
-        if getattr(self, "_return_ctx", False):
+        if return_ctx:
             return dict(
                 q=q,
                 z=z_flat.view(B, nf, R, self.r),
@@ -1028,14 +1027,9 @@ class Frames(nn.Module):
         )
 
     def encode_window_context(self, b, f_idx):
-        """Encodes frame indices f_idx and returns full unprojected contextualized
+        """Encodes frame indices `f_idx` and returns full unprojected contextualized
         entity, player, and scene representations alongside grounded coordinates."""
-        prev = getattr(self, "_return_ctx", False)
-        self._return_ctx = True
-        try:
-            return self._encode_sequence(b, f_idx)
-        finally:
-            self._return_ctx = prev
+        return self._encode_sequence(b, f_idx, return_ctx=True)
 
     def _encode_commands(
         self, b, f_idx, abil, prod_abil, ord_reg, owner, mask, return_changed=False

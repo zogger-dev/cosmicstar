@@ -48,6 +48,7 @@ import os
 import shutil
 import struct
 import sys
+import threading
 import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -73,6 +74,10 @@ def log(msg):
 # --------------------------------------------------------------------------------------
 # CDN
 # --------------------------------------------------------------------------------------
+class _SessionLocal(threading.local):
+    s = None
+
+
 class CDN:
     """Fetches from the TACT CDN with a local cache of configs and manifests (not
     archive ranges: those go straight into the storage)."""
@@ -86,10 +91,10 @@ class CDN:
         self.cache_dir = os.path.abspath(cache_dir)
         os.makedirs(self.cache_dir, exist_ok=True)
         self.host, self.path, self.threads = host, path, threads
-        self._local = __import__("threading").local()
+        self._local = _SessionLocal()
 
     def session(self):
-        s = getattr(self._local, "s", None)
+        s = self._local.s
         if s is None:
             s = self._local.s = self.requests.Session()
             a = self.requests.adapters.HTTPAdapter(
@@ -762,14 +767,6 @@ class CDNIndex:
 # --------------------------------------------------------------------------------------
 # The install
 # --------------------------------------------------------------------------------------
-BUILD_INFO_HEADER = (
-    "Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|Install Key!HEX:16|IM"
-    " Size!DEC:4|CDN Path!STRING:0|CDN Hosts!STRING:0|CDN"
-    " Servers!STRING:0|Tags!STRING:0|Armadillo!STRING:0|Last"
-    " Activated!STRING:0|Version!STRING:0|KeyRing!HEX:16|Product!STRING:0"
-)
-
-
 def read_build_info(install):
     path = os.path.join(install, ".build.info")
     with open(path) as f:

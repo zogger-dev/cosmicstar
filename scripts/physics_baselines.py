@@ -15,10 +15,9 @@ import numpy as np
 
 from cosmicstar.worldmodel.core import Vocab, paths
 from cosmicstar.worldmodel.data import EXCLUDED, game_store as physics_data
+from cosmicstar.worldmodel.data.game_store import I, MOVING_NEUTRALS
 
-MOVING_NEUTRALS = physics_data.MOVING_NEUTRALS
 LARVA = 151
-I = {n: i for i, n in enumerate(physics_data.RAW_NUMS)}
 
 
 def first_order_target(w):

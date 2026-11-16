@@ -118,9 +118,95 @@ def test_inspector_ui_static_assets() -> None:
         assert target.stat().st_size > 0, f"Empty static UI file: {target}"
 
 
+def test_no_dynamic_attr_antipattern_in_worldmodel() -> None:
+    """Enforce explicit class attributes instead of `getattr`/`hasattr`/`setattr` in `worldmodel/`."""
+    forbidden = {"getattr", "hasattr", "setattr"}
+    for p in sorted((ROOT / "src" / "cosmicstar" / "worldmodel").rglob("*.py")):
+        tree = ast.parse(p.read_text(), filename=str(p))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                assert node.func.id not in forbidden, (
+                    f"{p.relative_to(ROOT)}:L{node.lineno} uses `{node.func.id}(...)`; "
+                    "declare explicit attributes or method parameters instead."
+                )
+
+
+def test_no_unused_constants() -> None:
+    """Enforce zero transitively unused module-level constants across `src/` and `scripts/`."""
+    py_files = sorted(
+        p
+        for p in (
+            list((ROOT / "src").rglob("*.py"))
+            + list((ROOT / "scripts").rglob("*.py"))
+            + list((ROOT / "tests").rglob("*.py"))
+        )
+        if p.name != "__init__.py"
+    )
+    trees = {p: ast.parse(p.read_text(), filename=str(p)) for p in py_files}
+    consts: dict[tuple[Path, str], tuple[int, ast.stmt, set[str]]] = {}
+    for p, tree in trees.items():
+        for node in tree.body:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                val = node.value
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                names: list[str] = []
+                for t in targets:
+                    if isinstance(t, ast.Name):
+                        names.append(t.id)
+                    elif isinstance(t, ast.Tuple):
+                        names.extend(e.id for e in t.elts if isinstance(e, ast.Name))
+                rhs = {n.id for n in ast.walk(val) if isinstance(n, ast.Name)} if val else set()
+                for nm in names:
+                    if nm.isupper() or (nm.startswith("_") and len(nm) > 1 and nm[1:].isupper()):
+                        consts[(p, nm)] = (node.lineno, node, rhs)
+
+    live_names: set[str] = set()
+    import_aliases: list[tuple[str, str]] = []  # (local_alias, imported_orig)
+    for p, tree in trees.items():
+        const_nodes = {info[1] for (fp, _), info in consts.items() if fp == p}
+        for node in tree.body:
+            if node in const_nodes:
+                continue
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.asname:
+                        import_aliases.append((alias.asname, alias.name))
+                continue
+            if isinstance(node, ast.Import):
+                continue
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                    live_names.add(sub.id)
+                elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Load):
+                    live_names.add(sub.attr)
+
+    changed = True
+    while changed:
+        changed = False
+        for local_alias, orig_name in import_aliases:
+            if local_alias in live_names and orig_name not in live_names:
+                live_names.add(orig_name)
+                changed = True
+        for (_, nm), (_, _, rhs) in consts.items():
+            if nm in live_names:
+                for r in rhs:
+                    if r not in live_names:
+                        live_names.add(r)
+                        changed = True
+
+    dead = [
+        f"{p.relative_to(ROOT)}:L{ln} ({nm})"
+        for (p, nm), (ln, _, _) in sorted(consts.items())
+        if nm not in live_names
+    ]
+    assert not dead, f"Unused module-level constants detected: {dead}"
+
+
 if __name__ == "__main__":
     test_all_python_compiles_with_zero_undefined_globals()
     test_no_inverted_or_cross_script_imports()
     test_worldmodel_subpackage_dag()
     test_inspector_ui_static_assets()
-    print("All architectural boundary, symtable, and UI asset checks passed!")
+    test_no_dynamic_attr_antipattern_in_worldmodel()
+    test_no_unused_constants()
+    print("All architectural boundary, symtable, unused-constant, and UI asset checks passed!")

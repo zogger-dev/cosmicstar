@@ -181,7 +181,6 @@ import time
 import numpy as np
 
 LPS = 22.4
-EXCLUDED_BUILDS = {97364, 97425, 97563}  # patch 5.0.16, reverted
 # Importing the Wine run config registers it with pysc2: on Linux the Windows client
 # runs under Wine/Proton from a Lutris prefix (cosmicstar/envs/wine_run_config.py;
 # SC2PATH overrides).
@@ -192,12 +191,12 @@ from cosmicstar.envs.wine_run_config import (
 from cosmicstar.envs import (
     depot,
 )  # noqa: E402  maps and mods by hash (the client won't fetch them)
+from cosmicstar.worldmodel.core.constants import ENGINE_TAG_OFFSET  # noqa: E402
+from cosmicstar.worldmodel.core.paths import BALANCE_DIR  # noqa: E402
 from cosmicstar.worldmodel.data import corpus  # noqa: E402  the replay and games trees
+from cosmicstar.worldmodel.data.corpus import EXCLUDED_BUILDS  # noqa: E402
 
 SC2_DIR = sc2_install_dir() or r"C:\Program Files (x86)\StarCraft II"
-BALANCE_DIR = (
-    "data/worldmodel/balance"  # Editor exports per ruleset (export_balance.py)
-)
 CACHE_DIRS = battlenet_cache_dirs(SC2_DIR)
 # fetch a replay's missing map/mods from the depot into CACHE_DIRS[0] (--no_fetch off)
 FETCH_MISSING = True
@@ -422,7 +421,6 @@ def tracker_tables(path, until):
 
 # ---------------------------------------------------------------- engine playback
 
-ENGINE_TAG_OFFSET = 1 << 32  # engine tag = 2**32 + replay tag
 COSMETIC = (
     "Spray",
     "Reward",

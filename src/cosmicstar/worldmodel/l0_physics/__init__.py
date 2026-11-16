@@ -5,9 +5,7 @@ from .encoders import ActionEncoder, EntityEncoder, I, N_FLAGS, PLY_PROBE_IDX
 from .heads import (
     ACTIVE_FLAG_BITS,
     BirthHead,
-    DISCOUNT,
     EFF_MARGIN,
-    EFF_RADII,
     EffPersistHead,
     EffSpawnHead,
     MARGIN,
@@ -17,17 +15,15 @@ from .heads import (
     MAX_EFF_SPAWNS,
     N_EFF_SPAWN_TYPES,
     N_PTRS,
-    POS_BOOST,
-    POS_SCALE,
     REG,
     REG_ALWAYS_VALID,
     REG_LEGACY_NAMES,
     RecipientHead,
     RowHead,
-    pointer_pairs,
 )
+from .losses import DISCOUNT, POS_BOOST, POS_SCALE
 from .model import Physics
-from .trunk import Block, GRID, N_CODES, N_UNIT_EDGES, PhysicsEncoder, Tower
+from .trunk import Block, GRID, N_CODES, N_UNIT_EDGES, PhysicsEncoder, Tower, pointer_pairs
 
 __all__ = [
     "ACTIVE_FLAG_BITS",
@@ -36,7 +32,6 @@ __all__ = [
     "Block",
     "DISCOUNT",
     "EFF_MARGIN",
-    "EFF_RADII",
     "EffPersistHead",
     "EffSpawnHead",
     "EntityEncoder",

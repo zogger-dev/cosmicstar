@@ -18,7 +18,6 @@ import os
 import tempfile
 
 DEPOT_URL = "https://{region}-s2-depot.classic.blizzard.com/{hash}.{ext}"
-REGIONS = ("us", "eu", "kr")  # the depot is global; the host only picks a CDN edge
 MPQ_TYPES = {"s2ma", "s2mv"}  # types that are MPQ archives (magic "MPQ\\x1a")
 
 

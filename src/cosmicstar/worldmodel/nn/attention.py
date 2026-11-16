@@ -131,9 +131,11 @@ class FlexSpatial(nn.Module):
         return _flex_spatial_raw(q, k, v, mask, eng_tgt, par_tgt, ord_tgt, bd)
 
 
-def attend_spatial(q, k, v, mask, eng_tgt, par_tgt, ord_tgt, bias, flex_mod=None):
+def attend_spatial(
+    q, k, v, mask, eng_tgt, par_tgt, ord_tgt, bias, flex_mod: FlexSpatial | None = None
+):
     """Spatial self-attention with directed `[6, H]` unit-pointer edge biases."""
-    compiled_flex = flex_mod is not None and getattr(flex_mod, "is_compiled", False)
+    compiled_flex = flex_mod is not None and flex_mod.is_compiled
     if not q.is_cuda or (not compiled_flex and not torch.is_grad_enabled()):
         B, H, T, _ = q.shape
         am = torch.zeros(B, H, T, T, dtype=q.dtype, device=q.device)

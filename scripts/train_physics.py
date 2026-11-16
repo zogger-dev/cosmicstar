@@ -336,7 +336,7 @@ def evaluate(model, games, windows, seqs, L, workers):
                 logs[k] += float(v)
             for k, v in model.pos_eval.items():
                 pos[k].append(v)
-            if getattr(model, "eff_eval", None) is not None:
+            if model.eff_eval is not None:
                 for k, v in model.eff_eval.items():
                     eff_cnts[k] += int(v)
             n += 1

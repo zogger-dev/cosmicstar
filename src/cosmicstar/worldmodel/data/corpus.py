@@ -40,8 +40,10 @@ import json
 import os
 import re
 
-REPLAYS = "data/replays"
-GAMES = "data/games"
+from ..core.constants import ENGINE_TAG_OFFSET
+from ..core.paths import GAMES_DIR as GAMES
+from ..core.paths import REPLAYS_DIR as REPLAYS
+
 INDEX = "index.json"
 EXT = ".SC2Replay"
 ID_HEX = 16
@@ -364,7 +366,6 @@ def update_meta(path, slot, record):
 
 
 EXCLUDED_BUILDS = {97364, 97425, 97563}  # patch 5.0.16, reverted
-ENGINE_TAG_OFFSET = 1 << 32
 
 
 def tracker_lifecycle(path: str, until: int):

@@ -91,7 +91,6 @@ OPP_OBS_Q_COLS = (
     "shimmer_frac",    # 10: translucent cloak shimmer only (display=3, cloak=1)
     "snap_struct_frac",# 11: explored structure snapshot in fog
 )
-OQ = {name: i for i, name in enumerate(OPP_OBS_Q_COLS)}
 N_OPP_Q = len(OPP_OBS_Q_COLS)  # 12
 
 # 6 grounded physical observables per Player Macro Token

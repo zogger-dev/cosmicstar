@@ -42,10 +42,10 @@ import collections
 import numpy as np
 
 from . import replay_actions as ra
+from ..core.constants import ENGINE_TAG_OFFSET
 
 N_LISTS = 11  # control groups 0-9, the active selection is 10
 SELECTION = 10
-ENGINE_TAG_OFFSET = 1 << 32
 
 
 def ragged(acts, start_key, flat_key, i):

@@ -87,26 +87,7 @@ from ..core.constants import (
 )
 from ..nn.layers import norm_silu_mlp as mlp, small_init
 
-# Per-unit grounded physical columns q_u in R^8 (kept for unit tensor extraction & L2 compat)
-Q_COLS = ("1", "x", "y", "vx", "vy", "hp", "shield", "energy")
-Q = {name: i for i, name in enumerate(Q_COLS)}
-K_Q = len(Q_COLS)  # 8
-N_QQ = K_Q * (K_Q + 1) // 2  # 36 (kept for Layer 2 backward compatibility)
-
-POS_COLS = ("x", "y")
-VEL_COLS = ("vx", "vy")
-VAL_COLS = ("1", "hp", "shield", "energy")
-KIN_COLS = ("x", "y", "vx", "vy")
-ACTUATED_Q = ("vx", "vy", "energy")
-
-POS_IDX = tuple(Q[c] for c in POS_COLS)  # (1, 2)
-VEL_IDX = tuple(Q[c] for c in VEL_COLS)  # (3, 4)
-VAL_IDX = tuple(Q[c] for c in VAL_COLS)  # (0, 5, 6, 7)
-
-# Player resource ledger p_p = (minerals, vespene) / 1000
-PLY_COLS = ("minerals", "vespene")
-PL = {name: i for i, name in enumerate(PLY_COLS)}
-N_LEDGER = len(PLY_COLS)  # 2
+N_LEDGER = 2  # (minerals, vespene) / 1000
 
 # 10 Grounded Physical Totals per player (`x_obs`, zero Gram matrices, 100% translation-invariant)
 OBS_COLS = (
@@ -124,24 +105,10 @@ OBS_COLS = (
 OBS = {name: i for i, name in enumerate(OBS_COLS)}
 N_OBS_P = len(OBS_COLS)  # 10 grounded physical observables per player
 N_OBS_Q = 6              # indices 0..5 are configuration q_obs
-N_OBS_MOM = 4            # indices 6..9 are momentum/kinetic p_obs
-
-GROUND, P1, P2 = 0, 1, 2
-OWNERS = 3
-
-# Normalization constants
-N0 = 100.0          # canonical reference unit count
-BANK_SCALE = 1000.0  # mineral / vespene bank normalization
-MAP_SCALE = 100.0   # physical map coordinate scale (100 map units = 1 normalized unit)
-ENERGY_UNIT = 200.0  # spellcaster energy normalization (200 max energy)
-FPS = 22.4          # Faster game loops per second
-SPEED_SCALE = 5.0 / FPS  # canonical unit speed (5 map units/s) per Faster game loop
-R_LATENT = 16       # 16 non-negative continuous field channels per entity (D_p = 482)
 
 # Continuous 2D Polar Gauss-Rayleigh Wave-Packet Quadrature (10 rings x 8 angles = 80 wavevectors)
 N_WAVE_SCALES = 10
 N_WAVE_ANGLES = 8
-N_WAVES = N_WAVE_SCALES * N_WAVE_ANGLES  # 80 wavevectors -> 160 sin/cos features
 WAVE_SIGMA_MAP = 10.0  # characteristic local combat/base interaction Gaussian sigma (map units)
 
 
@@ -947,10 +914,6 @@ def _compiled_dynamics_step(dyn: PortHamiltonianDynamics, H_fn: Hamiltonian, x1,
     return dyn(x1, x2, u1, u2, H_fn, dt=dt)
 
 
-if hasattr(torch, "_functorch") and hasattr(torch._functorch, "config"):
-    torch._functorch.config.donated_buffer = False
-
-
 class EnergyModel(nn.Module):
     """Zero-Gram Continuous-Field Port-Hamiltonian World Model."""
 
@@ -983,11 +946,11 @@ class EnergyModel(nn.Module):
         )
 
     def compile_parts(self):
-        """Compiles the Port-Hamiltonian dynamics step with donated_buffer=False for create_graph=True."""
-        if hasattr(torch, "_functorch") and hasattr(torch._functorch, "config"):
-            torch._functorch.config.donated_buffer = False
-        if hasattr(torch, "compile"):
-            self._step_fn = torch.compile(_compiled_dynamics_step, dynamic=True)
+        """Compiles the Port-Hamiltonian dynamics step with `donated_buffer=False` for `create_graph=True`."""
+        import torch._functorch.config
+
+        torch._functorch.config.donated_buffer = False
+        self._step_fn = torch.compile(_compiled_dynamics_step, dynamic=True)
         return self
 
     def _goal_loss(

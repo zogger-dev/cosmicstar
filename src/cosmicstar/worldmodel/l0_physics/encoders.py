@@ -10,6 +10,14 @@ import math
 import torch
 from torch import nn
 
+from ..core.constants import (
+    C_GROUPS,
+    C_PLY,
+    EFF_WAVES,
+    N_BUFF_IDS,
+    N_EFFECT_IDS,
+    N_RAW_ABILITY_IDS,
+)
 from ..data.action_tokens import (
     C_ACTION,
     N_ACT_KINDS,
@@ -18,19 +26,15 @@ from ..data.action_tokens import (
     N_REMOVE,
     N_SUBGROUPS,
 )
+from ..data.game_store import C_LIVE, I, N_CARGO, PROD, QUEUE, RAW_NUMS
 from ..nn.layers import mlp
-from ..data.game_store import C_LIVE, N_CARGO, PROD, QUEUE, RAW_NUMS
-from ..core.constants import C_GROUPS, N_BUFF_IDS, N_EFFECT_IDS, N_RAW_ABILITY_IDS
 
-I = {n: i for i, n in enumerate(RAW_NUMS)}
-C_PLY = 14  # full ply_num tensor columns: PC_KEYS, cam_x, cam_y, cam_ok, supply_left
 PLY_IN_IDX = (0, 1, 10, 11, 12)  # player token inputs: minerals, vespene, cam_x, cam_y, cam_ok
 # 7 macroscopic counts read out via detached probe (warp_gate_count at 8 excluded)
 PLY_PROBE_IDX = (2, 3, 4, 5, 6, 7, 9)
 # a row's place: sin and cos of x and y at wavelengths from 1 to 256 map units
 MAP_WAVES = 8
 N_FLAGS = 16  # flags, flags2 bits
-EFF_WAVES = 6  # an effect's age: sin and cos at wavelengths from 4 to 1024 loops
 # embedded numbers per row, see row_numbers
 ROW_NUMS = len(RAW_NUMS) + 8 + 4 * MAP_WAVES + N_FLAGS
 STENCIL = 5  # 5 x 5 local 1-cell terrain/pathing/creep/visibility patch per unit

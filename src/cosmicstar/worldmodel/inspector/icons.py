@@ -19,8 +19,8 @@ from PIL import Image
 from cosmicstar.envs import wine_run_config
 from cosmicstar.envs.casc import Storage
 from cosmicstar.envs.tact import build_key
-
-MODS = ["core", "liberty", "swarm", "void", "voidmulti"]
+from ..core.constants import SC2_MODS as MODS
+from ..core.paths import ASSETS_DIR
 
 # Specific HUD & UI textures to always extract
 HUD_TEXTURES = {
@@ -486,7 +486,7 @@ def extract_icons(build: int = 98310, out_dir: str = "data/worldmodel/assets/ico
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build", type=int, default=98310)
-    ap.add_argument("--out", default="data/worldmodel/assets/icons")
+    ap.add_argument("--out", default=os.path.join(ASSETS_DIR, "icons"))
     args = ap.parse_args()
 
     extract_icons(build=args.build, out_dir=args.out)

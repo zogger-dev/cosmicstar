@@ -38,6 +38,11 @@ class Vocab:
         self.n_races = len(RACES)
         self.categories = {int(k): v for k, v in d.get("categories", {}).items()}
         self.producers = set(d.get("producers", []))
+        self._cat_lut: np.ndarray | None = None
+
+    @property
+    def ability_map(self) -> dict[int, int]:
+        return self._abil
 
     @classmethod
     def load(cls, path: str | None = None) -> "Vocab":
@@ -58,7 +63,7 @@ class Vocab:
     def category(self, raw_types):
         """Category of each raw unit type id (`CAT_OTHER` if unknown)."""
         raw = np.asarray(raw_types, np.int64)
-        if not hasattr(self, "_cat_lut"):
+        if self._cat_lut is None:
             self._cat_lut = np.full(
                 max(self.categories, default=0) + 1, CAT_OTHER, np.int64
             )

@@ -21,8 +21,8 @@ import copy
 import os
 import xml.etree.ElementTree as ET
 
-MODS = ("core", "liberty", "swarm", "void", "voidmulti")  # load order
-GAMEDATA = "data/worldmodel/gamedata"
+from ..core.constants import SC2_MODS as MODS
+from ..core.paths import GAMEDATA_DIR as GAMEDATA
 # EffectArray fields that carry mechanics (the rest are icons, tooltips, actors)
 MECHANICS = {
     "Amount",

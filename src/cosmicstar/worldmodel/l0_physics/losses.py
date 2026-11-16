@@ -15,9 +15,7 @@ from ..data.game_store import C_DYNAMIC, NEUTRAL, PATCH, PROD, QUEUE, TOP
 from .encoders import I, N_FLAGS, PLY_PROBE_IDX
 from .heads import (
     ACTIVE_FLAG_BITS,
-    DISCOUNT,
     EFF_MARGIN,
-    EFF_RADII,
     MARGIN,
     MAX_BIRTHS,
     MAX_EFF_AGE,
@@ -25,12 +23,14 @@ from .heads import (
     MAX_EFF_SPAWNS,
     N_EFF_SPAWN_TYPES,
     N_PTRS,
-    POS_BOOST,
-    POS_SCALE,
     REG,
     REG_ALWAYS_VALID,
 )
 from .trunk import GRID
+
+POS_SCALE = 0.29  # a fast unit's per-loop move, map units
+POS_BOOST = 4.0
+DISCOUNT = 0.05  # critters' whole loss and larvae's position
 
 
 class PhysicsLossesMixin:

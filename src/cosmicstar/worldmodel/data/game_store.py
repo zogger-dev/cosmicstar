@@ -34,7 +34,7 @@ from .action_tokens import GameActions
 from ..core.constants import (
     C_GROUPS,
     GAS_GAP_LOOPS,
-    GAS_TYPES as _GAS,
+    GAS_TYPES,
     NEUTRAL_PLAYER,
     N_EFFECT_IDS,
     N_RAW_ABILITY_IDS,
@@ -42,8 +42,6 @@ from ..core.constants import (
     WORKER_TYPES,
 )
 from ..core.paths import RULESETS_PATH
-
-GAS_TYPES = (*_GAS, 1955, 1956, 1960)  # the rich gas buildings of these patches too
 
 VIEWS = (1, 2)  # the views' file suffixes: player slots
 SOURCES = (
@@ -64,7 +62,7 @@ MOVING_NEUTRALS = (
 )  # neutral types seen moving in 30 games: critters; data, not names
 NEUTRAL = 2  # owner index of neutral rows
 BATCH = 64  # frames per Arrow batch (extract_states.ARROW_FRAMES)
-MARGIN = (
+GAP_MARGIN = (
     GAS_GAP_LOOPS + 1
 )  # frames read either side of a window, to bridge gaps across its edges
 PATCH = 3  # real cells per side each 64-level map token reads
@@ -309,6 +307,8 @@ class Game:
             for s in (1, 2)
         }
         self.acts = None
+        self.recip: dict = {}
+        self.autocast: dict = {}
         # any view's unit id -> a flat index over all rows: tags are the same in every
         # view, so a pointer reaches a row in another view, and a neutral's tags all
         # reach its one row
@@ -473,7 +473,7 @@ class Game:
         """
         t_end = t0 + (L - 1) * step
         out = []
-        for s, events in getattr(self, "autocast", {}).items():
+        for s, events in self.autocast.items():
             state = {}
             for loop, on, fam, but, units in events:
                 if loop >= t_end + 2:
@@ -753,7 +753,7 @@ class Game:
         if s == 0:
             return self._fill_neutrals(out, t0, L, row_of, step=step)
         t_end = t0 + (L - 1) * step
-        lo, hi = max(0, t0 - MARGIN), min(self.F, t_end + 1 + MARGIN)
+        lo, hi = max(0, t0 - GAP_MARGIN), min(self.F, t_end + 1 + GAP_MARGIN)
         U, Ls = self._read(s, lo, hi)
         if not U:
             return
@@ -1220,6 +1220,7 @@ RAW_NUMS = (
     "engaged",
     "z",
 )
+I = {name: i for i, name in enumerate(RAW_NUMS)}
 
 
 def _raw(u, i):
@@ -1286,9 +1287,6 @@ def effect_ages(d, near=1.5):
         cur = [(int(T[i]), int(O[i]), X[i], Y[i], int(age[i])) for i in range(a, b)]
         prev = cur
     return age
-
-
-FORCED = 16  # map tokens under effects always among each frame's decoded sample
 
 
 def collate(windows, vocab, rng=None, drop_dense_slots=False):

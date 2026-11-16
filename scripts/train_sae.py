@@ -87,7 +87,7 @@ def _build_unit_and_abil_names(
                     raw_abil_name[int(aid)] = short
 
     abil_names = {0: "Idle", 1: "Idle"}
-    for raw_a, v_idx in getattr(vocab, "_abil", {}).items():
+    for raw_a, v_idx in vocab.ability_map.items():
         abil_names[int(v_idx)] = raw_abil_name.get(int(raw_a), f"Abil_{raw_a}")
     return unit_names, abil_names
 

@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from ..data.game_store import C_LIVE, C_STATIC
-from ..nn.attention import Attend, Heads, PairAttend
+from ..nn.attention import Attend, FlexSpatial, Heads, PairAttend
 from ..nn.layers import FeedForward, ResBlock, mlp
 from ..nn.rope import ROPE_SHORTEST, RoPE1D, RoPE2D, cos_sin
 from .encoders import ActionEncoder, EntityEncoder, I
@@ -278,6 +278,17 @@ class Block(nn.Module):
             return a
         return self._act_timeline_body(a, ac[0], ac[1], ac[2], c["B"], c["F"])
 
+    def compile_parts(self, tubelet: int = 1, **kw) -> None:
+        self._spatial_qkv = torch.compile(self._spatial_qkv, **kw)
+        self._spatial_post = torch.compile(self._spatial_post, **kw)
+        self._temporal_step = torch.compile(self._temporal_step, **kw)
+        self._act_timeline_body = torch.compile(self._act_timeline_body, **kw)
+        self._act_qkv = torch.compile(self._act_qkv, **kw)
+        self._act_post = torch.compile(self._act_post, **kw)
+        if tubelet > 1:
+            self._pack_act_chunk = torch.compile(self._pack_act_chunk, **kw)
+            self._unpack_act_chunk = torch.compile(self._unpack_act_chunk, **kw)
+
 
 class Tower(nn.Module):
     """A plain ResNet over the live + static map at its own size: 3 stride-2 stages to an
@@ -388,22 +399,11 @@ class PhysicsEncoder(nn.Module):
         self.acts.compile(**kw)
         self.entities.units._dense = torch.compile(self.entities.units._dense, **kw)
         for m in self.modules():
-            if type(m).__name__ == "FlexSpatial":
+            if isinstance(m, FlexSpatial):
                 m.is_compiled = True
                 m.compile(**kw)
-        blk_names = (
-            "_spatial_qkv",
-            "_spatial_post",
-            "_temporal_step",
-            "_act_timeline_body",
-            "_act_qkv",
-            "_act_post",
-        )
-        if self.tubelet > 1:
-            blk_names = blk_names + ("_pack_act_chunk", "_unpack_act_chunk")
         for blk in self.blocks:
-            for name in blk_names:
-                setattr(blk, name, torch.compile(getattr(blk, name), **kw))
+            blk.compile_parts(tubelet=self.tubelet, **kw)
 
     @staticmethod
     @torch.no_grad()

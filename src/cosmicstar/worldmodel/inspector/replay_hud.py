@@ -229,7 +229,7 @@ class ReplayHudMixin:
         pl = b["ply_num"].float()
         v = torch.expm1(pl * 8.0)
 
-        meta = meta_info or (g.meta if hasattr(g, "meta") else {})
+        meta = meta_info or g.meta
         p1_name = clean_player_name(meta.get("p1_name", "Player 1"))
         p2_name = clean_player_name(meta.get("p2_name", "Player 2"))
         p1_race = meta.get("p1_race", "Terran")
@@ -408,7 +408,7 @@ class ReplayHudMixin:
                     continue
                 raw_abil = int(vl[i, 0])
                 prog = float(vl[i, 1])
-                tok = self.vocab._abil.get(raw_abil) if hasattr(self.vocab, "_abil") else None
+                tok = self.vocab.ability_map.get(raw_abil)
                 ab_str = self.vocab_abil_name.get(tok, "") if tok is not None else ""
                 raw_name, cat = self._parse_prod_abil_name(ab_str)
                 if not raw_name:

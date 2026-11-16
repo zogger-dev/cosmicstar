@@ -30,30 +30,6 @@ MAX_EFF_SPAWNS, EFF_MARGIN = 24, 2  # spawned AoE count classes; extra queries p
 N_EFF_SPAWN_TYPES = 16  # raw SC2 EffectData ids 0..12
 MAX_EFF_DOTS = 12  # 1 for circle AoEs, up to 11 for LurkerSpines/ThermalLances rays
 MAX_EFF_AGE = 8  # sub-tubelet spawn age classes (0 .. k - 1)
-EFF_RADII = (
-    0.0,
-    1.5,   # 1: PsiStorm
-    4.0,   # 2: GuardianShield
-    4.0,   # 3: TemporalFieldGrowing
-    4.0,   # 4: TemporalField
-    0.15,  # 5: ThermalLances
-    13.0,  # 6: ScannerSweep
-    0.5,   # 7: NukeDot
-    5.0,   # 8: LiberatorZoneSetup
-    5.0,   # 9: LiberatorZone
-    2.0,   # 10: BlindingCloud
-    0.5,   # 11: CorrosiveBile
-    0.5,   # 12: LurkerSpines
-    0.0,
-    0.0,
-    0.0,
-)
-POS_SCALE = 0.29  # a fast unit's per-loop move, map units
-POS_BOOST = 4.0
-DISCOUNT = 0.05  # critters' whole loss and larvae's position
-GRID = 16  # the grid's cells per side
-N_CODES = 5  # pair codes of the action pointers, see pointer_pairs
-N_UNIT_EDGES = 6  # eng->tgt, tgt->eng, child->par, par->child, ord0->tgt, tgt->ord0
 N_PTRS = 2 + QUEUE  # engaged, parent, ord[0..QUEUE-1]
 
 

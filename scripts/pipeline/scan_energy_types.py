@@ -19,11 +19,9 @@ import torch
 from cosmicstar.worldmodel.core import Vocab
 from cosmicstar.worldmodel.data import ActionVocab, splits as tp
 
-from cosmicstar.worldmodel.data import game_store as physics_data
 from cosmicstar.worldmodel.core.constants import FLYING_BIT, N_RAW_TYPES
-from cosmicstar.worldmodel.data.game_store import RAW_NUMS
-
-I = {n: i for i, n in enumerate(RAW_NUMS)}
+from cosmicstar.worldmodel.data import ActionVocab, game_store as physics_data, splits as tp
+from cosmicstar.worldmodel.data.game_store import I
 
 
 def main():
