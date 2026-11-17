@@ -12,10 +12,9 @@ import mpyq
 import numpy as np
 import torch
 
-from ..core.constants import P1, P2, PC
+from ..core.constants import PC
 from ..data import statefile
-from ..data.game_store import NEUTRAL, QUEUE
-from ..l1_tactical.frames import I
+from ..data.game_store import Game, I, QUEUE
 from .map_s2ma import clean_player_name
 
 logger = logging.getLogger(__name__)
@@ -44,6 +43,9 @@ class ReplayHudMixin:
                         "p_vespene_lost_army": d["p_vespene_lost_army"].copy() if "p_vespene_lost_army" in d.files else None,
                         "p_vespene_lost_economy": d["p_vespene_lost_economy"].copy() if "p_vespene_lost_economy" in d.files else None,
                         "p_vespene_lost_technology": d["p_vespene_lost_technology"].copy() if "p_vespene_lost_technology" in d.files else None,
+                        "p_minerals_used_current_army": d["p_minerals_used_current_army"].copy() if "p_minerals_used_current_army" in d.files else None,
+                        "p_vespene_used_current_army": d["p_vespene_used_current_army"].copy() if "p_vespene_used_current_army" in d.files else None,
+                        "p_food_used": d["p_food_used"].copy() if "p_food_used" in d.files else None,
                         "dead_frame_start": d["dead_frame_start"].copy() if "dead_frame_start" in d.files else None,
                         "dead_id": d["dead_id"].copy() if "dead_id" in d.files else None,
                         "up_loop": d["up_loop"].copy() if "up_loop" in d.files else None,
@@ -72,7 +74,10 @@ class ReplayHudMixin:
                     header_content = archive.header["user_data_header"]["content"]
                     header = s2protocol.versions.latest().decode_replay_header(header_content)
                     base_build = header["m_version"]["m_baseBuild"]
-                    protocol = s2protocol.versions.build(base_build)
+                    try:
+                        protocol = s2protocol.versions.build(base_build)
+                    except ImportError:
+                        protocol = s2protocol.versions.latest()
                     contents = archive.read_file("replay.tracker.events")
                     events = list(protocol.decode_replay_tracker_events(contents))
 
@@ -115,7 +120,11 @@ class ReplayHudMixin:
                                 # When a building is cancelled, 75% is refunded, losing 25% of building cost
                                 u_lower = u_type.lower()
                                 if u_lower in self._structure_names or u_lower in self.zerg_build_costs:
-                                    base_c = self.zerg_build_costs.get(u_lower) or self._unit_costs.get(u_lower, (0, 0))
+                                    base_c = (
+                                        self.zerg_build_costs[u_lower]
+                                        if u_lower in self.zerg_build_costs
+                                        else self._unit_costs.get(u_lower, (0, 0))
+                                    )
                                     mc = math.ceil(base_c[0] * 0.25)
                                     vc = math.ceil(base_c[1] * 0.25)
                                     kills_list.append((loop_k, u_own, u_type, mc, vc, True))
@@ -512,3 +521,53 @@ class ReplayHudMixin:
             "forces": forces,
             "units_lost": units_lost,
         }
+
+    def get_timeline(self, gid: str) -> dict[str, Any]:
+        """Returns full-match army value lead & supply timeline directly from `.cst` stats."""
+        with self.lock:
+            g = self._get_game(gid)
+            meta_info = self.catalog_by_id.get(gid, {"gid": gid, "duration_loops": g.F})
+            cst = self._get_game_cst_stats(gid)
+
+            loops = list(range(112, max(224, int(g.F)), 112))
+            t_sec = [round(l / 22.4, 2) for l in loops]
+            T = len(loops)
+            army_lead = [0.0] * T
+            p1_sup = [0.0] * T
+            p2_sup = [0.0] * T
+
+            if cst is not None and cst.get("p_loop") is not None and cst.get("p_player") is not None:
+                pl = cst["p_loop"]
+                pp = cst["p_player"]
+                am = cst.get("p_minerals_used_current_army")
+                av = cst.get("p_vespene_used_current_army")
+                fu = cst.get("p_food_used")
+                for idx_t, lp in enumerate(loops):
+                    m1 = (pl <= lp) & (pp == 1)
+                    m2 = (pl <= lp) & (pp == 2)
+                    v1 = 0.0
+                    v2 = 0.0
+                    if m1.any():
+                        i1 = int(np.where(m1)[0][-1])
+                        if am is not None and av is not None:
+                            v1 = float(am[i1] + av[i1])
+                        if fu is not None:
+                            p1_sup[idx_t] = round(float(fu[i1]), 1)
+                    if m2.any():
+                        i2 = int(np.where(m2)[0][-1])
+                        if am is not None and av is not None:
+                            v2 = float(am[i2] + av[i2])
+                        if fu is not None:
+                            p2_sup[idx_t] = round(float(fu[i2]), 1)
+                    army_lead[idx_t] = round((v1 - v2) / 1000.0, 3)
+
+            return {
+                "gid": gid,
+                "meta": meta_info,
+                "T": T,
+                "loops": loops,
+                "t_sec": t_sec,
+                "army_lead": army_lead,
+                "p1_supply": p1_sup,
+                "p2_supply": p2_sup,
+            }

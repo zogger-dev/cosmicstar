@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import collections
+import json
+import os
+from typing import Any
 
 import torch
 from torch import nn
 
 from ..data.game_store import C_DYNAMIC, PATCH, TOP
 from ..nn.layers import MapDecoder, mlp
+from ..nn.rope import LEGACY_ROPE_SHORTEST, ROPE_SHORTEST
 from .encoders import PLY_PROBE_IDX
 from .heads import (
     ACTIVE_FLAG_BITS,
@@ -24,6 +28,76 @@ from .losses import PhysicsLossesMixin
 from .trunk import PhysicsEncoder
 
 
+def infer_physics_arch(
+    path: str, ck: Any, sd: dict[str, torch.Tensor]
+) -> dict[str, Any]:
+    """Resolve `Physics` trunk/RoPE kwargs from embedded checkpoint config, sibling
+    `config.json`, and tensor shapes (defaulting pre-`rope_lo` checkpoints to `1/32`)."""
+    cfg: dict[str, Any] = {}
+    if isinstance(ck, dict) and isinstance(ck.get("config"), dict):
+        cfg = dict(ck["config"])
+    elif path:
+        cfg_path = os.path.join(os.path.dirname(path), "config.json")
+        if os.path.exists(cfg_path):
+            with open(cfg_path) as f:
+                cfg = json.load(f)
+    blk_idxs = {
+        int(k.split(".")[2])
+        for k in sd
+        if k.startswith("enc.blocks.") and k.split(".")[2].isdigit()
+    }
+    heads = int(
+        cfg["heads"] if "heads" in cfg else sd["enc.blocks.0.space_bias"].shape[1]
+    )
+    dh = int(
+        cfg["dh"]
+        if "dh" in cfg
+        else sd["enc.blocks.0.space.q.weight"].shape[0] // heads
+    )
+    kv_heads = int(
+        cfg["kv_heads"]
+        if "kv_heads" in cfg
+        else sd["enc.blocks.0.space.k.weight"].shape[0] // dh
+    )
+    d_tube = int(
+        cfg["d_tube"] if "d_tube" in cfg else sd["enc.blocks.0.space.q.weight"].shape[1]
+    )
+    d = int(
+        cfg["d"]
+        if "d" in cfg
+        else (
+            sd["enc.pers_pack.weight"].shape[1]
+            if "enc.pers_pack.weight" in sd
+            else d_tube
+        )
+    )
+    ff = int(
+        cfg["ff"] if "ff" in cfg else sd["enc.blocks.0.ff_space.w1.weight"].shape[0]
+    )
+    blocks = int(
+        cfg["blocks"] if "blocks" in cfg else (max(blk_idxs) + 1 if blk_idxs else 6)
+    )
+    spatial_every = int(cfg.get("spatial_every", 1))
+    tubelet = int(
+        cfg["tubelet"]
+        if "tubelet" in cfg
+        else (4 if "enc.pers_pack.weight" in sd else 1)
+    )
+    rope_lo = float(cfg["rope_lo"]) if "rope_lo" in cfg else LEGACY_ROPE_SHORTEST
+    return dict(
+        d=d,
+        blocks=blocks,
+        heads=heads,
+        kv_heads=kv_heads,
+        dh=dh,
+        ff=ff,
+        spatial_every=spatial_every,
+        tubelet=tubelet,
+        d_tube=d_tube,
+        rope_lo=rope_lo,
+    )
+
+
 class Physics(PhysicsLossesMixin, nn.Module):
     """Causal L0 engine simulator: encoder, residual next-tubelet head, grounded unit/
     queue/pointer heads, single-pass symmetric births with final-step actionlet cross-
@@ -37,15 +111,16 @@ class Physics(PhysicsLossesMixin, nn.Module):
         d=128,
         moving_neutrals=(),
         larva=151,
+        rope_lo: float = ROPE_SHORTEST,
         **kw,
     ):
         super().__init__()
-        self.enc = PhysicsEncoder(vocab, avocab, d, **kw)
+        self.enc = PhysicsEncoder(vocab, avocab, d, rope_lo=rope_lo, **kw)
         h_dim = self.enc.d_tube
         self.g = mlp(h_dim, h_dim, 2 * h_dim)
         nn.init.zeros_(self.g[-1].weight)
         nn.init.zeros_(self.g[-1].bias)
-        self.head = RowHead(h_dim, vocab.n_units, vocab.n_abilities)
+        self.head = RowHead(h_dim, vocab.n_units, vocab.n_abilities, rope_lo=rope_lo)
         self.births = BirthHead(h_dim, kw.get("heads", 8), self.head)
         self.eff_persist = EffPersistHead(h_dim)
         self.eff_spawns = EffSpawnHead(h_dim, kw.get("heads", 8))
@@ -59,7 +134,7 @@ class Physics(PhysicsLossesMixin, nn.Module):
         nn.init.zeros_(self.map_stay.weight)
         nn.init.constant_(self.map_stay.bias, 2.5)
         self.player_next = nn.Linear(h_dim, 2)  # raw (minerals, vespene) delta / 50
-        self.recip = RecipientHead(h_dim)
+        self.recip = RecipientHead(h_dim, rope_lo=rope_lo)
         # Auxiliary diagnostic probes: strictly detached from trunk representations
         self.ply_probe = mlp(h_dim, len(PLY_PROBE_IDX), h_dim)
         self.pb_probe = MapDecoder(h_dim, 4)

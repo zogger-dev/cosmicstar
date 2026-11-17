@@ -12,7 +12,6 @@ from torch import nn
 
 from ..core.constants import (
     C_GROUPS,
-    C_PLY,
     EFF_WAVES,
     N_BUFF_IDS,
     N_EFFECT_IDS,

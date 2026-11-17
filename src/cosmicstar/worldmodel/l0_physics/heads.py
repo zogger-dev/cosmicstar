@@ -38,7 +38,7 @@ class RowHead(nn.Module):
     queries, with zero-initialized signed f_src copy/flip residual gates on unit
     transitions."""
 
-    def __init__(self, d, n_units, n_abilities):
+    def __init__(self, d, n_units, n_abilities, rope_lo: float = ROPE_SHORTEST):
         super().__init__()
         self.unit, self.inside = nn.Linear(d, n_units), nn.Linear(d, 3)
         self.alive = nn.Linear(d, 1)
@@ -109,7 +109,7 @@ class RowHead(nn.Module):
         self.ptr_qh = nn.Linear(d, ptr_dh, bias=False)
         self.ptr_kh = nn.Linear(d, ptr_dh, bias=False)
         self.ptr_none = nn.Linear(d, 1)  # column R: "no target (-1)"
-        self.ptr_rope = RoPE2D(ptr_dh, lo=ROPE_SHORTEST, hi=256.0)
+        self.ptr_rope = RoPE2D(ptr_dh, lo=rope_lo, hi=256.0)
         self.ptr_shift = nn.Linear(d, N_PTRS * N_PTRS)
         nn.init.zeros_(self.ptr_shift.weight)
         nn.init.zeros_(self.ptr_shift.bias)
@@ -1159,7 +1159,7 @@ class RecipientHead(nn.Module):
     action-gated routing over f_anc's control/selection groups plus causal intra-tubelet
     box/click selections."""
 
-    def __init__(self, d):
+    def __init__(self, d, rope_lo: float = ROPE_SHORTEST):
         super().__init__()
         dh_s = max(4, ((d // 2) // 4) * 4)
         dh_c = d - dh_s
@@ -1170,7 +1170,7 @@ class RecipientHead(nn.Module):
         self.kc = nn.Linear(d, dh_c, bias=False)
         self.qs = nn.Linear(d, dh_s, bias=False)
         self.ks = nn.Linear(d, dh_s, bias=False)
-        self.rope = RoPE2D(dh_s, lo=ROPE_SHORTEST, hi=256.0)
+        self.rope = RoPE2D(dh_s, lo=rope_lo, hi=256.0)
         self.sel_gate = mlp(d, C_GROUPS + 2)
         self.row_bias = nn.Linear(d, 1)
         self.cmd_bias = nn.Linear(d, 1)

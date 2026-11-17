@@ -7,7 +7,8 @@ import math
 import torch
 from torch import nn
 
-ROPE_SHORTEST = 1.0 / 32.0
+ROPE_SHORTEST = 1.0 / 8.0
+LEGACY_ROPE_SHORTEST = 1.0 / 32.0
 TIME_SHORTEST, TIME_LONGEST = 3.0, 672.0
 
 
@@ -68,17 +69,3 @@ class RoPE2D(nn.Module):
         c, s = ang.cos()[:, None].to(x.dtype), ang.sin()[:, None].to(x.dtype)
         x1, x2 = x[..., 0::2], x[..., 1::2]
         return torch.stack([x1 * c - x2 * s, x1 * s + x2 * c], -1).flatten(-2)
-
-
-def apply_rope_2d(
-    vec: torch.Tensor, pos_map: torch.Tensor, rope_2d: RoPE2D
-) -> torch.Tensor:
-    """Apply 2D axial RoPE rotation to `[..., N, D]` using map-unit positions `[..., N, 2]`."""
-    orig_shape = vec.shape
-    N, D = orig_shape[-2], orig_shape[-1]
-    dh = rope_2d.omega.numel() * 4
-    heads = D // dh
-    v_flat = vec.reshape(-1, N, heads, dh).transpose(1, 2)
-    cs = cos_sin(rope_2d.angles(pos_map.reshape(-1, N, 2))).to(vec.dtype)
-    v_rot = rotate(v_flat, cs)
-    return v_rot.transpose(1, 2).reshape(orig_shape)

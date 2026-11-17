@@ -22,7 +22,7 @@ from .heads import (
     RowHead,
 )
 from .losses import DISCOUNT, POS_BOOST, POS_SCALE
-from .model import Physics
+from .model import Physics, infer_physics_arch
 from .trunk import Block, GRID, N_CODES, N_UNIT_EDGES, PhysicsEncoder, Tower, pointer_pairs
 
 __all__ = [
@@ -60,6 +60,7 @@ __all__ = [
     "Tower",
     "encoders",
     "heads",
+    "infer_physics_arch",
     "losses",
     "model",
     "pointer_pairs",

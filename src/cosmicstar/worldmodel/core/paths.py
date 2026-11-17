@@ -16,17 +16,12 @@ RULESETS_PATH = "data/worldmodel/rulesets.json"
 RULES_DIR = "data/worldmodel/rules"
 BALANCE_DIR = "data/worldmodel/balance"
 ABILITY_LINKS_PATH = "data/worldmodel/ability_links.json"
-ENERGY_TYPES_PATH = "data/worldmodel/energy_types.json"
 GAMEDATA_DIR = "data/worldmodel/gamedata"
 ASSETS_DIR = "data/worldmodel/assets"
 
 DEFAULT_L0_CKPT = (
     "data/worldmodel/runs/physics_l0_tubelet_d256_4pillars_10k/model_step10000.pt"
 )
-DEFAULT_L1_CKPT = "data/worldmodel/runs/energy_r16_zerogram/model_step44285.pt"
-DEFAULT_OBSERVER_CKPT = "data/worldmodel/runs/observer_v2/model_best.pt"
-DEFAULT_SAE_CKPT = "data/worldmodel/sae/sae_7layer.pt"
-DEFAULT_OBSERVER_CACHE = "data/worldmodel/observer_cache_v2"
 
 
 def resolve_vocab_path(path: str | None = None) -> str:

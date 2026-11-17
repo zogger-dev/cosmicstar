@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>CosmicStar — Replay &amp; Neural World Model Inspector</title>
+<title>CosmicStar — SC2 Replay &amp; L0 Physics Inspector</title>
   <link rel="stylesheet" href="/ui/styles.css">
 </head>
 <body>
@@ -11,13 +11,9 @@
   <!-- TOP CONTROL BAR -->
   <div class="topbar">
     <div class="topbar-group">
-      <div class="brand"><span class="brand-dot"></span>CosmicStar WorldModel Inspector</div>
+      <div class="brand"><span class="brand-dot"></span>CosmicStar L0 Physics Inspector</div>
       <select id="gameSelect" title="Select Replay (Unseen or Train)"></select>
-      <select id="l1CkptSelect" title="Layer 1 Checkpoint"></select>
-      <select id="l2ModeSelect" title="Layer 2 Summary Mode">
-        <option value="cont">L2: Continuous Prefix (cont_5k)</option>
-        <option value="burst">L2: Isolated 0.13s Burst (5k)</option>
-      </select>
+      <select id="ckptSelect" title="L0 Physics Checkpoint"></select>
     </div>
     <div class="topbar-group">
       <button id="btnStepBack5s" title="-5 seconds (-112 loops)">-5s</button>
@@ -28,94 +24,55 @@
       <button id="btnStepFwd1s" title="+1 second (+22 loops)">+1s</button>
       <button id="btnStepFwd5s" title="+5 seconds (+112 loops)">+5s</button>
       <span style="color:var(--text-secondary);font-size:11.5px;">Loop:</span>
-      <input type="number" id="loopInput" style="width:70px;" value="2000" step="14" />
-      <span style="color:var(--text-secondary);font-size:11.5px;">Win:</span>
-      <select id="winLenSelect" title="Causal temporal attention window length (frames)">
-        <option value="4">4f</option>
-        <option value="8" selected>8f</option>
-        <option value="16">16f</option>
+      <input type="number" id="loopInput" style="width:70px;" value="2000" step="16" />
+      <span style="color:var(--text-secondary);font-size:11.5px;">Tubelets:</span>
+      <select id="winLenSelect" title="Causal L0 tubelet context window (k=4 loops/tubelet)">
+        <option value="4">4t</option>
+        <option value="8" selected>8t</option>
+        <option value="12">12t</option>
       </select>
       <span id="latencyBadge" class="badge">Ready</span>
     </div>
   </div>
 
-  <!-- MAIN 3-COLUMN WORKBENCH (LEFT: SAE & CONTRIBUTING UNITS | CENTER: HERO MAP & TIMELINE | RIGHT: DEEP TABS) -->
+  <!-- MAIN 3-COLUMN WORKBENCH -->
   <div class="main-grid">
-    <!-- ================================================================== -->
-    <!-- LEFT COLUMN: Active Selection Bar + SAE Features + Contributing Units -->
-    <!-- ================================================================== -->
+    <!-- LEFT COLUMN: Live Units & L0 Token Cosine Similarity Drilldown -->
     <div class="col-left">
-      <!-- Active Selection & Quick Deselect Strip -->
       <div class="selection-bar">
         <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap; min-width:0; flex:1;">
           <span id="selChipUnit" class="sel-chip" title="Click to deselect active unit">Unit: None</span>
-          <span id="selChipOverlay" class="sel-chip" title="Click to reset field/SAE overlay to All 16D">Field: All 16D</span>
-          <span id="selChipMode" class="sel-chip" style="display:none;" title="Click to clear active Gram cell / SVD mode">Mode: None</span>
+          <span id="selChipGroup" class="sel-chip" style="display:none;" title="Click to deselect active unit group">Group: None</span>
         </div>
-        <button id="btnResetAllSelections" style="padding:2px 6px; font-size:10.5px;" title="Deselect unit, SAE feature, soloed field layer, and Gram mode (Shortcut: Esc)">✕ Clear All (Esc)</button>
+        <button id="btnResetAllSelections" style="padding:2px 6px; font-size:10.5px;" title="Clear unit and group selections (Shortcut: Esc)">✕ Clear All (Esc)</button>
       </div>
 
-      <!-- PANEL A: Active Layer-6 Top-K SAE Features on Current Frame -->
-      <div class="panel" style="height:41%; min-height:190px;">
+      <!-- PANEL A: Live Units & L0 Physics Predictions -->
+      <div class="panel" style="flex:1; min-height:260px;">
         <div class="panel-header">
           <div style="display:flex; align-items:center; gap:5px; min-width:0;">
-            <span class="panel-title">SAE Features on Map (L6)</span>
-            <span id="saeFrameBadge" class="badge" style="font-size:10px;">—</span>
-          </div>
-          <div style="display:flex; gap:4px; align-items:center;">
-            <select id="saeFeatFilter" style="font-size:10.5px; padding:1px 4px;" title="Filter SAE features list">
-              <option value="players" selected>Players (P1+P2)</option>
-              <option value="all">All Features</option>
-              <option value="resources">Resources Only</option>
-            </select>
-            <button id="btnClearSaeLeft" style="padding:1px 6px; font-size:10.5px; display:none;" class="danger" title="Deselect active SAE feature">✕ Deselect SAE</button>
-          </div>
-        </div>
-        <div style="font-size:10.5px; color:var(--text-secondary); display:flex; justify-content:space-between; align-items:center;">
-          <span>Click any feature to project its field &amp; see contributing units below (click again to deselect)</span>
-        </div>
-        <div class="scroll-box" style="flex:1; max-height:none;">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Feat</th>
-                <th>Live Map Units (Current Frame)</th>
-                <th>Units</th>
-                <th>P1+P2 Wt</th>
-              </tr>
-            </thead>
-            <tbody id="saeFeatureTableBody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- PANEL B: Contributing Units Inspector (Synced to Active SAE Feature / Field Layer / Map) -->
-      <div class="panel" style="flex:1; min-height:220px;">
-        <div class="panel-header">
-          <div style="display:flex; align-items:center; gap:5px; min-width:0;">
-            <span id="contribUnitsTitle" class="panel-title" style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Contributing Units</span>
+            <span id="contribUnitsTitle" class="panel-title">Live Units on Map</span>
             <span id="contribCountBadge" class="badge" style="font-size:10px;">0u</span>
           </div>
           <div style="display:flex; gap:4px; align-items:center;">
-            <select id="contribOwnerFilter" style="font-size:10.5px; padding:1px 4px;" title="Filter contributing units by owner">
+            <select id="contribOwnerFilter" style="font-size:10.5px; padding:1px 4px;" title="Filter live units by owner">
               <option value="players" selected>Players (P1+P2)</option>
               <option value="all">All Units</option>
               <option value="1">P1 Only</option>
               <option value="2">P2 Only</option>
               <option value="0">Neutrals / Minerals Only</option>
             </select>
-            <select id="contribSortMode" style="font-size:10.5px; padding:1px 4px;" title="Sort contributing units">
-              <option value="weight" selected>Sort: Field Wt m·f</option>
-              <option value="act">Sort: Activation f_u</option>
-              <option value="marginal">Sort: |dA_own| (Owner Adv)</option>
-              <option value="marginal_p1">Sort: |dA₁| (P1 Adv)</option>
-              <option value="mass">Sort: Mass m_u</option>
+            <select id="contribSortMode" style="font-size:10.5px; padding:1px 4px;" title="Sort live units">
+              <option value="delta" selected>Sort: ||Δs|| Pred</option>
+              <option value="norm">Sort: ||s|| Norm</option>
+              <option value="value">Sort: Unit Cost</option>
+              <option value="hp">Sort: HP + Shield</option>
             </select>
             <button id="btnDeselectUnitLeft" style="padding:1px 6px; font-size:10.5px; display:none;" title="Deselect currently selected unit">✕ Unit</button>
           </div>
         </div>
         <div id="contribTypeSummary" style="font-family:var(--font-mono); font-size:10.5px; color:var(--text-secondary); background:rgba(15,23,42,0.55); border:1px solid rgba(51,65,85,0.5); border-radius:4px; padding:3px 6px; line-height:1.35;">
-          Select an SAE feature above or a field layer z0..z15 on the map to inspect the units driving that activation.
+          Click any unit on the map or table to inspect its L0 Physics representation and cosine-similar peers.
         </div>
         <div class="scroll-box" style="flex:1; max-height:none;">
           <table class="data-table">
@@ -123,9 +80,9 @@
               <tr>
                 <th>Unit</th>
                 <th>Own</th>
-                <th id="contribColAct">Act f_u</th>
-                <th id="contribColWt">Field m·f</th>
-                <th id="contribColAdv" title="Marginal Advantage: how much unit existence increases its owner's advantage (dA_own/dw_i). Positive = helps owner; Negative = deficit/liability.">d(Adv)</th>
+                <th title="L0 transition residual norm ||g(s)||_2">||Δs||</th>
+                <th>HP</th>
+                <th>Cost</th>
                 <th>Order</th>
               </tr>
             </thead>
@@ -133,141 +90,46 @@
           </table>
         </div>
       </div>
-    </div>
 
-    <!-- ================================================================== -->
-    <!-- CENTER COLUMN: KPI Strip + Hero 2D Battlefield Map + Timeline      -->
-    <!-- ================================================================== -->
-    <div class="col-center">
-      <!-- KPI Strip -->
-      <div class="kpi-strip">
-        <div class="kpi-card">
-          <div class="kpi-label">P1 Energy (H₁)</div>
-          <div id="kpiH1" class="kpi-val" style="color:var(--p1);">—</div>
+      <!-- PANEL B: Selected Token L0 Cosine Similarity Drilldown -->
+      <div class="panel" style="height:34%; min-height:160px;">
+        <div class="panel-header">
+          <span class="panel-title">L0 Embedding Neighbors</span>
+          <span id="tokNeighborBadge" class="badge" style="font-size:10px;">None selected</span>
         </div>
-        <div class="kpi-card">
-          <div class="kpi-label">P2 Energy (H₂)</div>
-          <div id="kpiH2" class="kpi-val" style="color:var(--p2);">—</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Advantage (A₁)</div>
-          <div id="kpiA1" class="kpi-val">—</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Territorial Tug (2·V_tug)</div>
-          <div id="kpiTug" class="kpi-val" style="color:#c084fc;">—</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Dissipation (D₁ / D₂)</div>
-          <div id="kpiDiss" class="kpi-val" style="color:var(--diss);">—</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Goal Cosine (P1 / P2)</div>
-          <div id="kpiGoalCos" class="kpi-val" style="color:var(--ctrl);">—</div>
+        <div id="tokNeighborBody" class="scroll-box" style="flex:1; max-height:none; font-size:11px; color:var(--text-secondary);">
+          Select a unit to inspect its nearest L0 Physics embedding neighbors on the current frame.
         </div>
       </div>
+    </div>
 
-      <!-- PANEL 1: Hero 2D Map & Battlefield Canvas -->
+    <!-- CENTER COLUMN: Hero 2D Battlefield Map + Match Timeline -->
+    <div class="col-center">
       <div class="panel" style="flex:1; min-height:0;">
         <div class="panel-header">
-          <span class="panel-title">1. 2D Battlefield Map &amp; Potential Field Overlay</span>
+          <span class="panel-title">1. 2D Battlefield Map</span>
           <div style="display:flex; gap:5px; align-items:center; flex-wrap:wrap;">
-            <button id="btnDeselectUnitMap" style="padding:2px 6px; font-size:10.5px; display:none;" title="Deselect active unit (or click empty space on map)">✕ Deselect Unit</button>
-            <button id="btnClearOverlayMap" style="padding:2px 6px; font-size:10.5px; display:none;" title="Reset soloed SAE / Field Layer back to All 16D">✕ Reset Layer/SAE</button>
-            <select id="unitColorMode" title="Unit Color &amp; Halo Attribution">
-              <option value="owner">Units: Owner + Marginal Halo</option>
-              <option value="field_dim">Units: Active Field Layer z_k / SAE Feature</option>
-              <option value="marginal">Units: Marginal d(-A₁)/dw_i</option>
-              <option value="mass">Units: Learned Mass m_u = ||z_u||₂</option>
-              <option value="gram_mode">Units: Active Field / SVD Mode</option>
-              <option value="pca_rgb">Units: Layer l 3D PCA → RGB</option>
+            <button id="btnDeselectUnitMap" style="padding:2px 6px; font-size:10.5px; display:none;" title="Deselect active unit">✕ Deselect Unit</button>
+            <select id="fogModeSelect" title="Fog-of-War Visibility Overlay">
+              <option value="both" selected>Vision: Both Players</option>
+              <option value="p1">Vision: P1 Fog-of-War</option>
+              <option value="p2">Vision: P2 Fog-of-War</option>
+              <option value="off">Vision: Off (Full Terrain)</option>
+            </select>
+            <select id="unitColorMode" title="Unit Color Attribution">
+              <option value="owner" selected>Units: Owner</option>
+              <option value="pca_rgb">Units: L0 3D PCA → RGB</option>
+              <option value="pred_delta">Units: Transition ||Δs||₂</option>
               <option value="cos_sim">Units: Cosine Sim to Selected</option>
             </select>
           </div>
         </div>
 
-        <!-- Potential Field Overlay & Layer (Dimension / SAE) Inspector Bar -->
-        <div class="field-layer-bar">
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:5px; flex-wrap:wrap;">
-            <div style="display:flex; gap:5px; align-items:center; flex-wrap:wrap;">
-              <span style="font-size:10.5px; font-weight:700; color:#a5b4fc; text-transform:uppercase;">Field:</span>
-              <select id="mapBgMode" title="Select which 2D Spatial Field to overlay on top of the terrain" style="font-size:11px; padding:2px 5px;">
-                <option value="diff" selected>P1 − P2 Field: F₁(x,y) − F₂(x,y)</option>
-                <option value="p1">Player 1 Field: F₁(x,y)</option>
-                <option value="p2">Player 2 Field: F₂(x,y)</option>
-                <option value="contest">Contest Overlap: F₁(x,y) · F₂(x,y)</option>
-                <option value="env">Neutral / Resource Field: F_env(x,y)</option>
-                <option value="kinetic">Kinetic Momentum Field: Π(x,y)</option>
-                <option value="terrain_v">Terrain CNN Field: V_loc(x,y)</option>
-                <option value="threat_net">Intrinsic Leverage: P1 vs P2 ||∇_z A||</option>
-                <option value="threat_p1_risk">P1 Squad Leverage: ||∇_z A|| · g_m</option>
-                <option value="threat_p2_risk">P2 Squad Leverage: ||∇_z A|| · g_m</option>
-                <option value="terrain">Off (Terrain + Fog + Creep Only)</option>
-              </select>
-              <select id="fieldCombineMode" title="How to combine multiple selected dimensions" style="font-size:11px; padding:2px 5px;">
-                <option value="l2" selected>Multi: L2 ||F||</option>
-                <option value="signed">Multi: Sum ΣF</option>
-              </select>
-              <select id="saeMapSelect" title="Overlay a monosemantic Top-K Sparse Autoencoder (SAE) feature onto the 2D map instead of raw z0..z15 channels" style="font-size:11px; padding:2px 5px; max-width:215px; border-color:#818cf8; color:#e0e7ff;">
-                <option value="-1">SAE Overlay: Off (Use z0..z15)</option>
-              </select>
-            </div>
-            <div style="display:flex; gap:6px; align-items:center; font-size:11px; color:var(--text-secondary);">
-              <label title="Blend opacity of the Potential Field overlay over the map terrain" style="display:flex;align-items:center;gap:3px;">
-                <span>Alpha</span>
-                <input type="range" id="fieldAlphaSlider" min="15" max="95" value="72" style="width:50px; accent-color:#6366f1; cursor:pointer;" />
-              </label>
-              <label title="Draw iso-potential contour lines on the 2D field overlay" style="display:flex;align-items:center;gap:3px;cursor:pointer;">
-                <input type="checkbox" id="chkFieldContours" checked />Contours
-              </label>
-              <label title="Draw 2D momentum flux vector arrows (quivers) showing direction of momentum flow" style="display:flex;align-items:center;gap:3px;cursor:pointer;">
-                <input type="checkbox" id="chkMomentumQuivers" checked />Quivers
-              </label>
-            </div>
-          </div>
-
-          <div class="field-dim-pills" id="dimPillsWrap">
-            <span style="font-size:10.5px; color:var(--text-secondary); margin-right:1px;">Layers:</span>
-            <button class="dim-pill" id="dimPillOff" data-dim="off" title="Turn Potential Field Overlay Off (Terrain only)">✕ Off</button>
-            <button class="dim-pill active" id="dimPillAll" data-dim="all" title="Inspect all non-negative field dimensions combined">
-              <span id="dimPillAllLabel">All 16D</span>
-              <div class="dim-pill-bar"><div class="dim-pill-fill" style="width:100%;"></div></div>
-            </button>
-            <button class="dim-pill" data-dim="0" title="Click to isolate field layer z0 (click again to deselect)">z0<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill0"></div></div></button>
-            <button class="dim-pill" data-dim="1" title="Click to isolate field layer z1 (click again to deselect)">z1<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill1"></div></div></button>
-            <button class="dim-pill" data-dim="2" title="Click to isolate field layer z2 (click again to deselect)">z2<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill2"></div></div></button>
-            <button class="dim-pill" data-dim="3" title="Click to isolate field layer z3 (click again to deselect)">z3<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill3"></div></div></button>
-            <button class="dim-pill" data-dim="4" title="Click to isolate field layer z4 (click again to deselect)">z4<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill4"></div></div></button>
-            <button class="dim-pill" data-dim="5" title="Click to isolate field layer z5 (click again to deselect)">z5<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill5"></div></div></button>
-            <button class="dim-pill" data-dim="6" title="Click to isolate field layer z6 (click again to deselect)">z6<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill6"></div></div></button>
-            <button class="dim-pill" data-dim="7" title="Click to isolate field layer z7 (click again to deselect)">z7<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill7"></div></div></button>
-            <button class="dim-pill" data-dim="8" title="Click to isolate field layer z8 (click again to deselect)">z8<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill8"></div></div></button>
-            <button class="dim-pill" data-dim="9" title="Click to isolate field layer z9 (click again to deselect)">z9<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill9"></div></div></button>
-            <button class="dim-pill" data-dim="10" title="Click to isolate field layer z10 (click again to deselect)">z10<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill10"></div></div></button>
-            <button class="dim-pill" data-dim="11" title="Click to isolate field layer z11 (click again to deselect)">z11<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill11"></div></div></button>
-            <button class="dim-pill" data-dim="12" title="Click to isolate field layer z12 (click again to deselect)">z12<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill12"></div></div></button>
-            <button class="dim-pill" data-dim="13" title="Click to isolate field layer z13 (click again to deselect)">z13<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill13"></div></div></button>
-            <button class="dim-pill" data-dim="14" title="Click to isolate field layer z14 (click again to deselect)">z14<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill14"></div></div></button>
-            <button class="dim-pill" data-dim="15" title="Click to isolate field layer z15 (click again to deselect)">z15<div class="dim-pill-bar"><div class="dim-pill-fill" id="dimFill15"></div></div></button>
-            <label title="When checked, clicking z0..z15 toggles multiple dimensions on/off instead of soloing a single dimension" style="display:flex;align-items:center;gap:3px;font-size:10.5px;color:#c084fc;margin-left:auto;cursor:pointer;user-select:none;">
-              <input type="checkbox" id="chkMultiDim" />+Multi
-            </label>
-          </div>
-
-          <div id="fieldLayerSummary" style="font-family:var(--font-mono); font-size:10.5px; color:var(--text-secondary); display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; border-top:1px solid rgba(51,65,85,0.45); padding-top:4px;">
-            <span>Click any layer <b>z0..z15</b> or select an <b>SAE Feature</b> on the left to inspect its 2D potential field &amp; unit loadings</span>
-          </div>
-        </div>
-
         <div class="checkbox-row">
-          <label><input type="checkbox" id="chkAttnRays" checked />2D-RoPE Attn Rays</label>
-          <label><input type="checkbox" id="chkForceAdv" checked />Force -∇A₁</label>
-          <label><input type="checkbox" id="chkForceKin" />Force ∇T</label>
           <label title="Show or hide neutral mineral fields and geysers"><input type="checkbox" id="chkShowNeutrals" checked />Minerals</label>
           <label title="Subtly dim neutral minerals so player army &amp; bases pop out"><input type="checkbox" id="chkDimNeutrals" checked />Dim Minerals</label>
+          <label><input type="checkbox" id="chkCreep" checked />Creep</label>
           <label><input type="checkbox" id="chkS2MA" checked />.s2ma AirBlockers/Shrines</label>
-          <label title="Overlay Perceiver M=64 Squad Token centroids, spread ellipses, visibility, and intrinsic learned leverage ||∇_z A||" style="color:#a5b4fc;font-weight:600;"><input type="checkbox" id="chkSquadTokens" />Squads (M=64)</label>
-          <label style="display:none;"><input type="checkbox" id="chkAnchors" />Anchors</label>
           <label style="color:#c084fc;font-weight:600;"><input type="checkbox" id="chkDragMove" />Drag Unit (What-If)</label>
           <button id="btnResetView" style="padding:1px 6px;font-size:11px;margin-left:auto;">Reset Zoom</button>
         </div>
@@ -282,15 +144,13 @@
         </div>
       </div>
 
-      <!-- PANEL 2: Multi-Scale Timeline Scrubber -->
+      <!-- PANEL 2: Match Army Value & Supply Timeline Scrubber -->
       <div class="panel" style="height:185px;">
         <div class="panel-header">
-          <span class="panel-title">2. Multi-Scale Hamiltonian Timeline (L1 0.6s + L2 5.0s)</span>
+          <span class="panel-title">2. Match Army Value &amp; Supply Timeline</span>
           <div style="display:flex; gap:10px; font-size:11px; color:var(--text-secondary);">
-            <span><b style="color:var(--p1);">━</b> A₁(P1 Lead)</span>
-            <span><b style="color:var(--p2);">━</b> A₁(P2 Lead)</span>
-            <span><b style="color:#a78bfa;">━</b> A₁(L2)</span>
-            <span><b style="color:#10b981;">━</b> A₁(Total)</span>
+            <span><b style="color:var(--p1);">━</b> P1 Army Lead</span>
+            <span><b style="color:var(--p2);">━</b> P2 Army Lead</span>
             <span>Click chart to seek</span>
           </div>
         </div>
@@ -299,13 +159,9 @@
       </div>
     </div>
 
-    <!-- ================================================================== -->
-    <!-- RIGHT COLUMN: Observer Match HUD, Production, Forces & SAE Group   -->
-    <!-- ================================================================== -->
+    <!-- RIGHT COLUMN: Broadcast Match HUD, Production, Forces, Upgrades & Casualties -->
     <div class="col-right" style="overflow-y:auto; max-height:calc(100vh - 54px);">
-      <!-- 1. ESL MATCH LEADERBOARD HUD (Image 2 style) -->
       <div class="esl-hud">
-        <!-- Player 1 Row (Red) -->
         <div class="esl-player-row p1" id="eslRowP1">
           <div class="esl-name-box">
             <span class="esl-race-crest" id="hudP1Race">T</span>
@@ -333,7 +189,6 @@
           </div>
         </div>
 
-        <!-- Center Divider with Category Icons (Image 2 style) -->
         <div class="esl-divider-row">
           <div class="esl-name-box" style="font-weight:700; color:#94a3b8; font-size:9.5px; padding-left:2px;">
             <span>PLAYER</span>
@@ -360,7 +215,6 @@
           </div>
         </div>
 
-        <!-- Player 2 Row (Blue) -->
         <div class="esl-player-row p2" id="eslRowP2">
           <div class="esl-name-box">
             <span class="esl-race-crest" id="hudP2Race">Z</span>
@@ -389,82 +243,6 @@
         </div>
       </div>
 
-      <!-- 1b. MULTI-SCALE STOCHASTIC OBSERVER v2 (+120s Theory-of-Mind + L1 Chunk Flow) -->
-      <div class="obs-panel" id="observerPanel">
-        <div class="row-group-title">
-          <div style="display:flex; align-items:center; gap:5px;">
-            <span style="color:#a5b4fc;">STOCHASTIC OBSERVER v2 (+120s)</span>
-            <span id="obsStatusBadge" class="badge" style="font-size:9.5px; padding:0 4px;">32 branches</span>
-          </div>
-          <button id="btnToggleThreatMap" style="padding:1px 6px; font-size:10px; border-color:#6366f1; color:#e0e7ff;" title="Overlay intrinsic learned leverage ||∇_z A|| &amp; Perceiver M=64 Squad Tokens on the 2D battlefield map">
-            Leverage Map
-          </button>
-        </div>
-
-        <!-- Dual-Mode Counterplay Segmented Control -->
-        <div class="obs-mode-seg" id="obsModeSeg">
-          <button class="obs-mode-btn active" data-obs-mode="forecast" title="Roll out natural player policies π(u_p | h^(p), c_p) under fog-of-war">Forecast Play</button>
-          <button class="obs-mode-btn" data-obs-mode="counterplay_p1" title="Optimal P1 Counterplay: CFG ΔA>0 + manifold +∇_u A_1 polish">P1 Counterplay</button>
-          <button class="obs-mode-btn" data-obs-mode="counterplay_p2" title="Optimal P2 Counterplay: CFG ΔA<0 + manifold -∇_u A_1 polish">P2 Counterplay</button>
-        </div>
-
-        <!-- Omniscient Positional Evaluation & +120s Stronger Hand Bar -->
-        <div class="obs-stronger-wrap" title="Omniscient Positional Lead σ(A₀/1500) now and fraction of +120s futures where each player holds A(τ₀+120s) > 0">
-          <div class="obs-stronger-labels">
-            <span id="obsStrongP1" style="color:#f87171;">P1: 50%</span>
-            <span id="obsLeadCenterLbl" style="font-size:9px; color:var(--text-muted); font-weight:600;">Omni Lead Now • +120s</span>
-            <span id="obsStrongP2" style="color:#60a5fa;">50% :P2</span>
-          </div>
-          <div class="obs-stronger-track">
-            <div id="obsStrongBarP1" class="obs-stronger-p1" style="width:50%;"></div>
-            <div class="obs-stronger-p2"></div>
-            <div class="obs-stronger-mid"></div>
-          </div>
-        </div>
-
-        <!-- 4 KPI Cells: Purely Learned Omni A0, Drift E[dA], Initiative P(dA>0), Plan Misalignment -->
-        <div class="obs-kpi-grid">
-          <div class="obs-kpi-cell" title="Purely learned Omniscient Hamiltonian Advantage A(τ₀) = H₁ − H₂ (zero hardcoded cost formula)">
-            <span class="obs-kpi-lbl">Omni A(τ₀)</span>
-            <span id="obsKpiA0" class="obs-kpi-val">—</span>
-          </div>
-          <div class="obs-kpi-cell" title="Expected +120s Advantage Drift E[A(τ₀+120s) − A(τ₀)] across 32 Common-Random-Number futures">
-            <span class="obs-kpi-lbl">Drift E[ΔA]</span>
-            <span id="obsKpiDrift" class="obs-kpi-val">—</span>
-          </div>
-          <div class="obs-kpi-cell" title="Initiative: Probability that P1 / P2 improves net positional advantage over +120s">
-            <span class="obs-kpi-lbl">Initiative</span>
-            <span id="obsKpiInit" class="obs-kpi-val">—</span>
-          </div>
-          <div class="obs-kpi-cell" id="obsKpiVolCell" title="3-Stream Theory-of-Mind Plan Misalignment: policy velocity shift ||v(h_omni) - v(h_fog)|| when fog is lifted">
-            <span class="obs-kpi-lbl">Misalign P1|P2</span>
-            <span id="obsKpiVol" class="obs-kpi-val" style="color:#fbbf24; font-size:10.5px;">—</span>
-          </div>
-        </div>
-
-        <!-- Multi-Horizon Advantage Fan Chart (Now .. +120s) -->
-        <canvas id="observerFanCanvas" height="86" style="width:100%; display:block; border-radius:4px; background:rgba(9,13,22,0.7);"></canvas>
-
-        <!-- Theory-of-Mind Unscouted Threat Attribution -->
-        <div class="obs-tom-box" id="obsUnscoutedBox">
-          <div style="display:flex; justify-content:space-between; align-items:center; color:#cbd5e1; font-weight:700; font-size:9.5px;">
-            <span>THEORY-OF-MIND UNSCOUTED THREATS</span>
-            <span id="obsVolSummary" style="font-family:var(--font-mono); color:var(--text-secondary); font-weight:500;">σ=—</span>
-          </div>
-          <div id="obsUnscoutedList" style="display:flex; flex-direction:column; gap:2.5px;">
-            <span style="color:var(--text-muted); font-style:italic;">Awaiting observer evaluation…</span>
-          </div>
-        </div>
-
-        <!-- L1ChunkFlowDecoder +5.0s (16 x 0.3125s) Tactical Micro Scrubber -->
-        <div class="obs-micro-bar" title="Scrub or animate the 16-frame (0.3125s/step, +5.0s) L1ChunkFlowDecoder unit trajectories, orders, casualties, and spawns/warp-ins on the 2D map">
-          <button id="btnMicroPlay" style="padding:1px 6px; font-size:9.8px; font-weight:700; border-color:#818cf8; color:#e0e7ff; white-space:nowrap;">▶ +5s Micro</button>
-          <input type="range" id="microStepSlider" min="0" max="16" value="0" style="flex:1; accent-color:#818cf8; cursor:pointer;" />
-          <span id="microStepLabel" style="font-family:var(--font-mono); font-size:9.8px; color:#c7d2fe; min-width:74px; text-align:right;">Live τ₀</span>
-        </div>
-      </div>
-
-      <!-- 2. PRODUCTION QUEUE (Image 1 style) -->
       <div class="row-group-panel">
         <div class="row-group-title">
           <span>PRODUCTION</span>
@@ -484,11 +262,10 @@
         </div>
       </div>
 
-      <!-- 3. UNITS & FORCES (Row Groups) -->
       <div class="row-group-panel">
         <div class="row-group-title">
           <span>UNITS &amp; FORCES</span>
-          <span style="font-size:10px; font-weight:400; color:var(--text-secondary);">Click card to isolate units &amp; reverse-attribute SAE</span>
+          <span style="font-size:10px; font-weight:400; color:var(--text-secondary);">Click card to highlight group on map</span>
         </div>
         <div class="unit-row-item">
           <div class="unit-row-bar p1" title="Player 1 Forces (Workers &amp; Army)"></div>
@@ -500,7 +277,6 @@
         </div>
       </div>
 
-      <!-- 4. STRUCTURES (Row Groups) -->
       <div class="row-group-panel">
         <div class="row-group-title">
           <span>STRUCTURES</span>
@@ -516,7 +292,6 @@
         </div>
       </div>
 
-      <!-- 4. UPGRADES (Row Groups) -->
       <div class="row-group-panel">
         <div class="row-group-title">
           <span>UPGRADES</span>
@@ -536,7 +311,6 @@
         </div>
       </div>
 
-      <!-- 5. UNITS LOST (Row Groups with Minerals / Vespene breakdown) -->
       <div class="row-group-panel">
         <div class="row-group-title">
           <span>UNITS LOST</span>
@@ -567,17 +341,6 @@
               <span style="font-size:11px; color:var(--text-muted); font-style:italic;">No losses</span>
             </div>
           </div>
-        </div>
-      </div>
-
-      <!-- 6. REVERSE SAE FEATURE ATTRIBUTION PANEL -->
-      <div class="sae-attr-box" id="reverseSaePanel">
-        <div class="sae-attr-header">
-          <span id="reverseSaeTitle" style="font-weight:700; font-size:11.5px; color:#e0e7ff;">Reverse SAE Feature Attribution</span>
-          <button id="btnDeselectGroup" style="padding:1px 6px; font-size:10px; display:none;" class="danger">✕ Deselect Group</button>
-        </div>
-        <div id="reverseSaeBody" style="font-size:11px; color:var(--text-secondary); line-height:1.4;">
-          Click any unit or structure card above (e.g. <b>56 SCVs</b> or <b>6 Marauders</b>) to highlight them across the battlefield and inspect which Sparse Autoencoder features activate the strongest.
         </div>
       </div>
     </div>

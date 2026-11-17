@@ -14,6 +14,7 @@ window.onunhandledrejection = function(e) {
   document.body.prepend(errDiv);
   console.error("Unhandled promise rejection:", e.reason);
 };
+
 // ============================================================================
 // GLOBAL STATE
 // ============================================================================
@@ -25,26 +26,9 @@ let FRAME = null;
 let TOKEN_DETAILS = null;
 
 let SELECTED_UNIT_ROW = null;
-let SELECTED_TOK_IDX = null; // null when deselected
-let SELECTED_GROUP_KEY = null; // e.g. "p1_SCV"
-let SELECTED_GROUP_ROWS = new Set(); // Set of unit row indices in the selected group
-let USER_DESELECTED_UNIT = true; // default to no unit selected so map isn't cluttered until clicked
-let ACTIVE_GRAM_CELL = null; // null when deselected, or [i, j]
-let ACTIVE_GRAM256_CELL = [0, 0]; // default (0, 0) in 256x256 / NxN / 8x256
-let GRAM_256_DATA = null;
-let ACTIVE_SVD_MODE = null; // 0..7 if eigenmode selected
-let ACTIVE_L2_BASIS = -1;   // 0..15 if W_c column selected
-let ACTIVE_FIELD_DIMS = new Set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]); // Selected potential field dimensions
-let ACTIVE_SAE_FID = -1;    // Selected Layer-6 SAE feature ID (-1 = Off, use z0..z15)
-let LAST_FIELD_EVAL = null; // Cached { grid, G, isDiverging, lo, hi, maxAbs, label }
-let _fieldOffscreenCanvas = null;
-
-function getRDim() {
-  if (FRAME && FRAME.gram && FRAME.gram.labels_8 && FRAME.gram.labels_8.length > 0) {
-    return FRAME.gram.labels_8.length;
-  }
-  return 16;
-}
+let SELECTED_TOK_IDX = null;
+let SELECTED_GROUP_KEY = null;
+let SELECTED_GROUP_ROWS = new Set();
 
 let COUNTERFACTUAL = {
   deleted_rows: [],
@@ -72,11 +56,8 @@ function unescapeHtml(str) {
   const txt = document.createElement("textarea");
   txt.innerHTML = str;
   let val = txt.value;
-  // Strip SC2 <sp/> tags and replace with a space
   val = val.replace(/<\s*\/?\s*sp\s*\/?>/gi, " ");
-  // Strip SC2 color tags <c val="..."> and </c>
   val = val.replace(/<\/?c(\s+[^>]*)?>/gi, "");
-  // Collapse consecutive whitespace
   val = val.replace(/\s+/g, " ").trim();
   return val;
 }

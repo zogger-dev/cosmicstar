@@ -15,10 +15,8 @@ from .layers import (
     MapFourier,
     ResBlock,
     mlp,
-    norm_silu_mlp,
-    small_init,
 )
-from .rope import ROPE_SHORTEST, RoPE1D, RoPE2D, apply_rope_2d, cos_sin, rotate
+from .rope import LEGACY_ROPE_SHORTEST, ROPE_SHORTEST, RoPE1D, RoPE2D, cos_sin, rotate
 
 __all__ = [
     "Attend",
@@ -26,6 +24,7 @@ __all__ = [
     "FeedForward",
     "FlexSpatial",
     "Heads",
+    "LEGACY_ROPE_SHORTEST",
     "MapDecoder",
     "MapFourier",
     "PairAttend",
@@ -33,12 +32,9 @@ __all__ = [
     "ResBlock",
     "RoPE1D",
     "RoPE2D",
-    "apply_rope_2d",
     "attend_pairs",
     "attend_spatial",
     "cos_sin",
     "mlp",
-    "norm_silu_mlp",
     "rotate",
-    "small_init",
 ]

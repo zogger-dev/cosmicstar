@@ -39,14 +39,20 @@ from cosmicstar.worldmodel.data.splits import (
     map_of,
     of_patch,
 )
+from cosmicstar.worldmodel.nn.rope import ROPE_SHORTEST
 
 runtime.configure_torch_env()
 
 
-def save_checkpoint(run: str, model, opt, step_num: int) -> str:
+def save_checkpoint(
+    run: str, model, opt, step_num: int, config: dict | None = None
+) -> str:
+    payload = dict(model=model.state_dict(), opt=opt.state_dict(), step=step_num)
+    if config is not None:
+        payload["config"] = config
     return runtime.atomic_save_checkpoint(
         f"{run}/model_step{step_num}.pt",
-        dict(model=model.state_dict(), opt=opt.state_dict(), step=step_num),
+        payload,
     )
 
 
@@ -494,7 +500,13 @@ def main():
         help="frames per causal tubelet (1: frame-by-frame)",
     )
     ap.add_argument("--d_tube", type=int, default=256, help="tubelet trunk width")
-    ap.add_argument("--dh", type=int, default=64)
+    ap.add_argument("--dh", type=int, default=128)
+    ap.add_argument(
+        "--rope_lo",
+        type=float,
+        default=ROPE_SHORTEST,
+        help="shortest spatial RoPE2D wavelength in map units",
+    )
     ap.add_argument("--heads", type=int, default=8)
     ap.add_argument("--kv_heads", type=int, default=4)
     ap.add_argument("--ff", type=int, default=1024)
@@ -619,6 +631,7 @@ def main():
         spatial_every=args.spatial_every,
         tubelet=args.tubelet,
         d_tube=args.d_tube,
+        rope_lo=args.rope_lo,
     ).cuda()
     model.enc.grad_ckpt = args.ckpt
     if not args.no_compile:
@@ -742,10 +755,11 @@ def main():
     if ck:
         opt.load_state_dict(ck["opt"])
         del ck
+    ckpt_cfg = dict(vars(args), commit=commit, map_ids=map_ids)
     if not args.measure:
         os.makedirs(run, exist_ok=True)
         json.dump(
-            dict(vars(args), commit=commit, map_ids=map_ids),
+            ckpt_cfg,
             open(
                 f"{run}/config_from{start}.json" if start else f"{run}/config.json", "w"
             ),
@@ -866,7 +880,9 @@ def main():
                     break
                 continue
             if stop_sig[0] is not None:
-                ckpt_path = save_checkpoint(run, model, opt, completed_step)
+                ckpt_path = save_checkpoint(
+                    run, model, opt, completed_step, config=ckpt_cfg
+                )
                 last_saved[0] = completed_step
                 print(
                     json.dumps(
@@ -904,7 +920,9 @@ def main():
                     flush=True,
                 )
                 if stop_sig[0] is not None:
-                    ckpt_path = save_checkpoint(run, model, opt, completed_step)
+                    ckpt_path = save_checkpoint(
+                        run, model, opt, completed_step, config=ckpt_cfg
+                    )
                     last_saved[0] = completed_step
                     print(
                         json.dumps(
@@ -921,13 +939,15 @@ def main():
                 time.time() - t_start > args.hours * 3600 - 300
             )  # 5 minutes kept for the last checkpoint and its evaluation
             if (step + 1) % args.save_every == 0 or (step + 1) == steps or out_of_time:
-                save_checkpoint(run, model, opt, step + 1)
+                save_checkpoint(run, model, opt, step + 1, config=ckpt_cfg)
                 last_saved[0] = step + 1
                 if stop_sig[0] is None:
                     full_eval(step + 1)
             if stop_sig[0] is not None:
                 if last_saved[0] != completed_step:
-                    ckpt_path = save_checkpoint(run, model, opt, completed_step)
+                    ckpt_path = save_checkpoint(
+                        run, model, opt, completed_step, config=ckpt_cfg
+                    )
                     last_saved[0] = completed_step
                 else:
                     ckpt_path = f"{run}/model_step{completed_step}.pt"
@@ -952,7 +972,9 @@ def main():
             and completed_step > last_saved[0]
         ):
             opt.zero_grad(set_to_none=True)
-            ckpt_path = save_checkpoint(run, model, opt, completed_step)
+            ckpt_path = save_checkpoint(
+                run, model, opt, completed_step, config=ckpt_cfg
+            )
             last_saved[0] = completed_step
             print(
                 json.dumps(

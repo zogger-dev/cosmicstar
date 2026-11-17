@@ -22,9 +22,7 @@ ALLOWED_WORLDMODEL_DEPS: dict[str, set[str]] = {
     "nn": set(),
     "data": {"core"},
     "l0_physics": {"core", "nn", "data"},
-    "l1_tactical": {"core", "nn", "data"},
-    "l2_observer": {"core", "nn", "data", "l1_tactical"},
-    "inspector": {"core", "nn", "data", "l0_physics", "l1_tactical", "l2_observer"},
+    "inspector": {"core", "nn", "data", "l0_physics"},
 }
 
 

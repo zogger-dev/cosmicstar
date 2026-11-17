@@ -1,4 +1,4 @@
-"""Top-level stateful GPU `WorldModelInspector` service composing L1, SAE, L2, and HUD views."""
+"""`WorldModelInspector` service composing `L0` `Physics` and the SC2 broadcast replay HUD."""
 
 from __future__ import annotations
 
@@ -11,46 +11,36 @@ from typing import Any
 
 import torch
 
-from ..core import paths, runtime
+from ..core import Vocab, paths, runtime
 from ..core.tables import (
     EXCLUDE_FROM_CASUALTIES,
-    Tables,
     ZERG_BUILD_COSTS,
     load_ability_name_maps,
     load_unit_metadata,
 )
-from ..core.vocab import Vocab
-from ..data import statefile
-from ..data.action_tokens import ActionVocab
-from ..data.game_store import Game, base_paths
-from ..data.splits import EXCLUDED, of_patch
-from ..l1_tactical import (
-    D_SQUAD_DEFAULT,
-    EnergyModel,
-    Frames,
-    HindsightOutcomePosterior,
-    L1ChunkFlowDecoder,
-    MultiLayerSAEStack,
-    PerceiverSquadCompressor,
+from ..data import (
+    EXCLUDED,
+    ActionVocab,
+    Game,
+    base_paths,
+    game_store,
+    of_patch,
+    statefile,
 )
-from ..l2_observer import ObserverWorldModelL2
-from .l1_frame import L1FrameMixin
-from .l1_gram_sae import L1GramSaeMixin
+from ..l0_physics import Physics, infer_physics_arch
+from ..nn.rope import ROPE_SHORTEST
 from .map_s2ma import S2MAMapCache, clean_player_name
-from .observer_view import ObserverViewMixin
+from .physics_frame import PhysicsFrameMixin
 from .replay_hud import ReplayHudMixin
 
 logger = logging.getLogger(__name__)
 
 
 class WorldModelInspector(
-    ObserverViewMixin,
-    L1FrameMixin,
-    L1GramSaeMixin,
+    PhysicsFrameMixin,
     ReplayHudMixin,
 ):
-    """Stateful GPU inspector engine for `L1` (`Frames` + `EnergyModel` + `SAE`) and
-    `L2` (`ObserverWorldModelL2` + `L1ChunkFlowDecoder`) over StarCraft II replays."""
+    """Stateful GPU inspector engine for `L0` `Physics` and SC2 replay HUD."""
 
     def __init__(
         self,
@@ -59,8 +49,7 @@ class WorldModelInspector(
         split_path: str = paths.SPLITS_PATH,
         unit_data_path: str = paths.UNIT_DATA_PATH,
         rulesets_path: str = paths.RULESETS_PATH,
-        l1_ckpt: str = paths.DEFAULT_L1_CKPT,
-        observer_ckpt: str = paths.DEFAULT_OBSERVER_CKPT,
+        ckpt: str = paths.DEFAULT_L0_CKPT,
         patch: str = "",
         base_build: int = 94137,
         device: str = "cuda",
@@ -72,10 +61,8 @@ class WorldModelInspector(
 
         self.vocab = Vocab.load(vocab_path)
         self.avocab = ActionVocab()
-        self.tables = Tables(base_build, unit_data=unit_data_path, rulesets=rulesets_path)
         self.s2ma_cache = S2MAMapCache()
 
-        # Unified unit & ability metadata from core.tables
         self.unit_meta: dict[int, dict[str, Any]] = load_unit_metadata(unit_data_path)
         self._unit_costs: dict[str, tuple[int, int]] = {
             u["name"].lower(): (int(u.get("minerals", 0)), int(u.get("vespene", 0)))
@@ -83,21 +70,21 @@ class WorldModelInspector(
             if "name" in u
         }
         self._replay_path_map: dict[str, str] = {
-            os.path.splitext(os.path.basename(p))[0]: p
-            for p in glob.glob(f"{paths.REPLAYS_DIR}/**/*.SC2Replay", recursive=True)
+            os.path.basename(rp)[: -len(".SC2Replay")]: rp
+            for rp in glob.glob(os.path.join(paths.REPLAYS_DIR, "**", "*.SC2Replay"), recursive=True)
         }
         self.exclude_from_dead: frozenset[str] = EXCLUDE_FROM_CASUALTIES
-        self._structure_names: set[str] = {
+        self._structure_names: frozenset[str] = frozenset(
             u["name"].lower()
             for u in self.unit_meta.values()
             if u.get("structure") and "name" in u
-        }
+        )
         self.zerg_build_costs: dict[str, tuple[int, int]] = dict(ZERG_BUILD_COSTS)
+
         self.raw_abil_name, self.vocab_abil_name = load_ability_name_maps(
-            self.vocab, self.tables.ruleset, rulesets_path=rulesets_path
+            self.vocab, base_build=base_build, rulesets_path=rulesets_path
         )
 
-        # Discover extracted games across all 5 SC2 builds (~932 games)
         with open(split_path) as f:
             split = json.load(f)
         unseen_ids = set(split["held_out_games"]) - set(EXCLUDED)
@@ -126,63 +113,32 @@ class WorldModelInspector(
         self._build_catalog()
 
         self._open_games: dict[str, Game] = {}
-
-        # Layer 1 Energy & Frames inspector stack
-        self.model_l1 = EnergyModel(256, 32, 256).to(device).eval()
-        self.enc_l1 = Frames(
-            self.vocab, self.tables, 256, 32, attn_layers=6, dh=64, ff=768
-        ).to(device).eval()
-        self.enc_l1.grad_ckpt = False
-
-        # Multi-Scale Stochastic Observer v2 stack
-        self.obs_enc = Frames(
-            self.vocab, self.tables, 256, 32, attn_layers=6, dh=64, ff=768
-        ).to(device).eval()
-        self.obs_enc.grad_ckpt = False
-        self.obs_pooler = PerceiverSquadCompressor(self.tables, d_l1=256).to(device).eval()
-        self.obs_posterior = HindsightOutcomePosterior().to(device).eval()
-        self.obs_decoder = L1ChunkFlowDecoder(d_l1=256, d_squad=D_SQUAD_DEFAULT).to(device).eval()
-        self.obs_l2 = ObserverWorldModelL2(rollout_steps=4).to(device).eval()
-        self._obs_game_cache: dict[str, dict[str, Any]] = {}
-        self.observer_ckpt_default = observer_ckpt
-        self.active_observer_ckpt = ""
-        self._observer_mtime = 0.0
-
         self._last_frame_cache: dict[str, Any] = {}
         self._cst_cache: dict[str, Any] = {}
 
-        self.active_l1_ckpt = ""
-        if os.path.exists(l1_ckpt):
-            self.load_l1_checkpoint(l1_ckpt)
-            self.obs_enc.load_state_dict(self.enc_l1.state_dict(), strict=False)
-        self._maybe_reload_observer(observer_ckpt)
-
-        self.sae_path = paths.DEFAULT_SAE_CKPT
-        self.sae_mtime = 0.0
-        self.sae_stack: MultiLayerSAEStack | None = None
-        self._maybe_load_sae()
-
-    def _maybe_load_sae(self) -> None:
-        if not os.path.exists(self.sae_path):
-            return
-        try:
-            mt = os.path.getmtime(self.sae_path)
-            if self.sae_stack is not None and mt <= self.sae_mtime:
-                return
-            ck = torch.load(self.sae_path, map_location=self.device, weights_only=False)
-            stack = MultiLayerSAEStack(
-                n_layers=int(ck.get("n_layers", 7)),
-                d_in=int(ck.get("d_in", 256)),
-                d_sae=int(ck.get("d_sae", 128)),
-                k_active=int(ck.get("k_active", 4)),
-            ).to(self.device).eval()
-            stack.load_state_dict(ck["state_dict"])
-            if "feature_meta" in ck:
-                stack.feature_meta = ck["feature_meta"]
-            self.sae_stack = stack
-            self.sae_mtime = mt
-        except Exception:
-            pass
+        self._model_arch: dict[str, Any] = {}
+        self.active_ckpt = ""
+        if ckpt and os.path.exists(ckpt):
+            self.load_checkpoint(ckpt)
+        else:
+            self._model_arch = dict(
+                d=128,
+                blocks=6,
+                heads=8,
+                kv_heads=4,
+                dh=128,
+                ff=1024,
+                spatial_every=1,
+                tubelet=4,
+                d_tube=256,
+                rope_lo=ROPE_SHORTEST,
+            )
+            self.model = Physics(
+                self.vocab,
+                self.avocab,
+                moving_neutrals=game_store.MOVING_NEUTRALS,
+                **self._model_arch,
+            ).to(device).eval()
 
     def _build_catalog(self) -> None:
         race_short = {"Terran": "T", "Zerg": "Z", "Protoss": "P", "Random": "R"}
@@ -200,20 +156,26 @@ class WorldModelInspector(
                 n2 = clean_player_name(p2.get("name", "Player 2")) or "Player 2"
                 dur = int(meta.get("duration_loops", 0))
                 map_name = meta.get("map_name", os.path.basename(os.path.dirname(base)))
+                res1 = p1.get("result", "")
+                res2 = p2.get("result", "")
+                winner = 1 if res1 == "Win" else (2 if res2 == "Win" else 0)
                 item = {
                     "gid": gid,
                     "subset": self.game_subset.get(gid, "train"),
+                    "map": map_name,
                     "map_name": map_name,
                     "matchup": f"{r1}v{r2}",
                     "p1_name": n1,
                     "p2_name": n2,
-                    "p1_race": p1.get("race", ""),
-                    "p2_race": p2.get("race", ""),
+                    "p1_race": p1.get("race", "Terran"),
+                    "p2_race": p2.get("race", "Zerg"),
                     "p1_mmr": p1.get("mmr", 0),
                     "p2_mmr": p2.get("mmr", 0),
-                    "p1_result": p1.get("result", ""),
-                    "p2_result": p2.get("result", ""),
+                    "p1_result": res1,
+                    "p2_result": res2,
+                    "winner": winner,
                     "duration_loops": dur,
+                    "duration_s": round(dur / 22.4, 1),
                     "duration_sec": round(dur / 22.4, 1),
                 }
                 items.append(item)
@@ -231,77 +193,42 @@ class WorldModelInspector(
         self.catalog = items
 
     def list_checkpoints(self) -> dict[str, list[str]]:
-        l1_ckpts = sorted(
-            glob.glob("data/worldmodel/runs/energy_*/model_step*.pt"),
+        ckpts = sorted(
+            glob.glob("data/worldmodel/runs/physics*/model_*.pt"),
             key=os.path.getmtime,
             reverse=True,
         )
-        obs_ckpts = sorted(
-            glob.glob("data/worldmodel/runs/observer_v2*/model_*.pt"),
-            key=os.path.getmtime,
-            reverse=True,
-        )
-        seen_obs = []
-        for p in ([self.active_observer_ckpt] if self.active_observer_ckpt else []) + obs_ckpts:
-            if p and os.path.exists(p) and p not in seen_obs:
-                seen_obs.append(p)
-        return {"l1": l1_ckpts[:25], "observer": seen_obs[:10]}
+        seen = []
+        for p in ([self.active_ckpt] if self.active_ckpt else []) + ckpts:
+            if p and os.path.exists(p) and p not in seen:
+                seen.append(p)
+        return {"l0": seen[:25]}
 
-    def _maybe_reload_observer(self, preferred_path: str | None = None) -> None:
-        candidates = []
-        if preferred_path:
-            candidates.append(preferred_path)
-        if self.observer_ckpt_default:
-            candidates.append(self.observer_ckpt_default)
-            candidates.append(
-                os.path.join(os.path.dirname(self.observer_ckpt_default), "model_latest.pt")
-            )
-        chosen = next((p for p in candidates if p and os.path.exists(p)), None)
-        if not chosen:
-            return
-        try:
-            mt = os.path.getmtime(chosen)
-            if chosen == self.active_observer_ckpt and mt <= self._observer_mtime:
-                return
-            self.load_observer_checkpoint(chosen)
-        except Exception as e:
-            logger.warning("Could not load observer checkpoint %s: %s", chosen, e)
-
-    def load_observer_checkpoint(self, path: str) -> None:
+    def load_checkpoint(self, path: str) -> None:
         with self.lock:
             ck = torch.load(path, map_location=self.device, weights_only=False)
-            for key, mod in (
-                ("enc", self.obs_enc),
-                ("pooler", self.obs_pooler),
-                ("posterior", self.obs_posterior),
-                ("decoder", self.obs_decoder),
-                ("obs_l2", self.obs_l2),
-            ):
-                if key in ck:
-                    mod.load_state_dict(runtime.clean_state_dict(ck[key]), strict=False)
-                mod.eval()
-            self.active_observer_ckpt = path
-            self._observer_mtime = os.path.getmtime(path)
-            self._obs_game_cache.clear()
-
-    def load_l1_checkpoint(self, path: str) -> None:
-        with self.lock:
-            ck = torch.load(path, map_location=self.device, weights_only=False)
-            m_sd = self.model_l1.state_dict()
-            ck_m = {
-                k: v for k, v in runtime.clean_state_dict(ck["model"]).items()
-                if k in m_sd and m_sd[k].shape == v.shape
-            }
-            self.model_l1.load_state_dict(ck_m, strict=False)
-            e_sd = self.enc_l1.state_dict()
-            ck_e = {
-                k: v for k, v in runtime.clean_state_dict(ck["enc"]).items()
-                if k in e_sd and e_sd[k].shape == v.shape
-            }
-            self.enc_l1.load_state_dict(ck_e, strict=False)
-            self.model_l1.eval()
-            self.enc_l1.eval()
-            self.active_l1_ckpt = path
+            raw_m = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
+            if isinstance(raw_m, dict):
+                sd = runtime.clean_state_dict(raw_m)
+                arch = infer_physics_arch(path, ck, sd)
+                if arch != self._model_arch:
+                    self._model_arch = arch
+                    self.model = Physics(
+                        self.vocab,
+                        self.avocab,
+                        moving_neutrals=game_store.MOVING_NEUTRALS,
+                        **arch,
+                    ).to(self.device).eval()
+                m_sd = self.model.state_dict()
+                ck_m = {
+                    k: v
+                    for k, v in sd.items()
+                    if k in m_sd and m_sd[k].shape == v.shape
+                }
+                if ck_m:
+                    self.model.load_state_dict(ck_m, strict=False)
+            self.model.eval()
+            self.active_ckpt = path
             self._last_frame_cache.clear()
 
     def _get_game(self, gid: str) -> Game:

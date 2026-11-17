@@ -31,7 +31,7 @@ class Block(nn.Module):
         heads,
         kv_heads,
         ff,
-        dh=32,
+        dh=128,
         spatial_every=1,
         offset=0,
     ):
@@ -339,21 +339,22 @@ class PhysicsEncoder(nn.Module):
         blocks=6,
         heads=8,
         kv_heads=4,
-        dh=64,
+        dh=128,
         ff=1024,
         spatial_every=1,
         tubelet=4,
         d_tube=256,
+        rope_lo: float = ROPE_SHORTEST,
         **_unused,
     ):
         super().__init__()
-        self.d, self.dh, self.tubelet = d, dh, tubelet
+        self.d, self.dh, self.tubelet, self.rope_lo = d, dh, tubelet, rope_lo
         self.d_tube = d_tube if tubelet > 1 else d
         self.spatial_every = spatial_every
         self.acts = ActionEncoder(avocab, d)
         self.entities = EntityEncoder(vocab, d, self.acts)
         self.tower = Tower(C_LIVE + C_STATIC, d)
-        self.rope = RoPE2D(dh, lo=ROPE_SHORTEST, hi=256.0)
+        self.rope = RoPE2D(dh, lo=rope_lo, hi=256.0)
         self.rope_t = RoPE1D(dh)
         if tubelet > 1:
             self.entities.use_eff_view = True

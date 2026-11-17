@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launches the interactive Replay & Neural World Model Inspector server.
+"""Launches the interactive SC2 Replay & `L0` `Physics` World Model Inspector server.
 
 Usage:
     PYTHONPATH=src .venv/bin/python scripts/inspect_worldmodel.py --port 8765
@@ -111,35 +111,15 @@ class InspectorHTTPHandler(BaseHTTPRequestHandler):
                 {
                     "games": INSPECTOR.catalog,
                     "checkpoints": INSPECTOR.list_checkpoints(),
-                    "active_l1_ckpt": INSPECTOR.active_l1_ckpt,
-                    "active_observer_ckpt": INSPECTOR.active_observer_ckpt,
+                    "active_ckpt": INSPECTOR.active_ckpt,
                 }
-            )
-            return
-
-        if path.startswith("/api/game/") and "/observer/" in path:
-            parts = path.strip("/").split("/")
-            gid = parts[2]
-            loop_t = int(parts[4])
-            n_branches = int(qs.get("branches", ["32"])[0])
-            horizon = int(qs.get("horizon", ["24"])[0])
-            mode = qs.get("mode", ["forecast"])[0]
-            self._send_json(
-                INSPECTOR.inspect_observer_rollout(
-                    gid,
-                    loop_t=loop_t,
-                    n_branches=n_branches,
-                    horizon_steps=horizon,
-                    mode=mode,
-                )
             )
             return
 
         if path.startswith("/api/game/") and path.endswith("/timeline"):
             parts = path.strip("/").split("/")
             gid = parts[2]
-            mode = qs.get("mode", ["cont"])[0]
-            self._send_json(INSPECTOR.get_timeline(gid, mode=mode))
+            self._send_json(INSPECTOR.get_timeline(gid))
             return
 
         if path.startswith("/api/game/") and "/frame/" in path:
@@ -155,23 +135,7 @@ class InspectorHTTPHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/token/"):
             parts = path.strip("/").split("/")
             tok_idx = int(parts[2])
-            layer = int(qs.get("layer", ["5"])[0])
-            head = int(qs.get("head", ["0"])[0])
-            self._send_json(
-                INSPECTOR.query_token_details(tok_idx=tok_idx, layer=layer, head=head)
-            )
-            return
-
-        if path == "/api/gram256":
-            owner = qs.get("owner", ["p1"])[0]
-            mat_type = qs.get("mat_type", ["G_cc_256"])[0]
-            cell_i = int(qs.get("i", ["0"])[0])
-            cell_j = int(qs.get("j", ["0"])[0])
-            self._send_json(
-                INSPECTOR.query_gram_256(
-                    owner=owner, mat_type=mat_type, cell_i=cell_i, cell_j=cell_j
-                )
-            )
+            self._send_json(INSPECTOR.query_token_details(tok_idx=tok_idx))
             return
 
         self._send_json({"error": f"Not found: {path}"}, status=404)
@@ -185,16 +149,10 @@ class InspectorHTTPHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
 
         if path == "/api/checkpoint":
-            if "l1_ckpt" in body and os.path.exists(body["l1_ckpt"]):
-                INSPECTOR.load_l1_checkpoint(body["l1_ckpt"])
-            if "observer_ckpt" in body and os.path.exists(body["observer_ckpt"]):
-                INSPECTOR.load_observer_checkpoint(body["observer_ckpt"])
-            self._send_json(
-                {
-                    "active_l1_ckpt": INSPECTOR.active_l1_ckpt,
-                    "active_observer_ckpt": INSPECTOR.active_observer_ckpt,
-                }
-            )
+            ckpt_p = body.get("ckpt") or body.get("l0_ckpt")
+            if ckpt_p and os.path.exists(ckpt_p):
+                INSPECTOR.load_checkpoint(ckpt_p)
+            self._send_json({"active_ckpt": INSPECTOR.active_ckpt})
             return
 
         if path.startswith("/api/game/") and "/frame/" in path:
@@ -218,8 +176,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--l1_ckpt", default=paths.DEFAULT_L1_CKPT)
-    ap.add_argument("--observer_ckpt", default=paths.DEFAULT_OBSERVER_CKPT)
+    ap.add_argument("--ckpt", default=paths.DEFAULT_L0_CKPT)
     args = ap.parse_args()
 
     print("Initializing CosmicStar WorldModelInspector on GPU...", flush=True)
@@ -231,9 +188,7 @@ def main():
         except Exception as e:
             print(f"Warning: could not auto-extract SC2 game icons ({e}); falling back to SVGs.", flush=True)
 
-    INSPECTOR = WorldModelInspector(
-        l1_ckpt=args.l1_ckpt, observer_ckpt=args.observer_ckpt
-    )
+    INSPECTOR = WorldModelInspector(ckpt=args.ckpt)
     if INSPECTOR.catalog:
         gid0 = INSPECTOR.catalog[0]["gid"]
         INSPECTOR.inspect_frame(gid0, loop_t=2000, window_len=8)

@@ -15,28 +15,6 @@ def mlp(d_in: int, d: int, hidden: int | None = None) -> nn.Sequential:
     return nn.Sequential(nn.Linear(d_in, hidden), nn.GELU(), nn.Linear(hidden, d))
 
 
-def norm_silu_mlp(
-    d_in: int, d_out: int, hidden: int, bias: bool = True
-) -> nn.Sequential:
-    """Three-layer normalized SiLU MLP (`Linear -> LayerNorm -> SiLU -> Linear -> SiLU -> Linear`)."""
-    return nn.Sequential(
-        nn.Linear(d_in, hidden),
-        nn.LayerNorm(hidden),
-        nn.SiLU(),
-        nn.Linear(hidden, hidden),
-        nn.SiLU(),
-        nn.Linear(hidden, d_out, bias=bias),
-    )
-
-
-def small_init(m: nn.Linear, std: float = 1e-3) -> nn.Linear:
-    """Initialize a `Linear` layer with small Gaussian weights (`std=1e-3`) and zero bias."""
-    nn.init.normal_(m.weight, mean=0.0, std=std)
-    if m.bias is not None:
-        nn.init.zeros_(m.bias)
-    return m
-
-
 class FeedForward(nn.Module):
     """Pre-norm SwiGLU block with fused gate+up GEMM and residual skip."""
 

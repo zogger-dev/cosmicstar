@@ -49,7 +49,7 @@ def load(tubelet=4):
                 break
         if b:
             break
-    dh = 64 if tubelet > 1 else 32
+    dh = 128 if tubelet > 1 else 32
     ff = 1024 if tubelet > 1 else 512
     return (
         physics.Physics(
