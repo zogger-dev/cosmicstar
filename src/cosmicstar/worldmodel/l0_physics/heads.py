@@ -12,7 +12,7 @@ from ..core.constants import C_GROUPS, N_BUFF_IDS, N_EFFECT_IDS, N_RAW_ABILITY_I
 from ..data.game_store import NEUTRAL, PROD, QUEUE
 from ..nn.attention import Heads, PairAttend
 from ..nn.layers import mlp
-from ..nn.rope import ROPE_SHORTEST, RoPE2D, cos_sin
+from ..nn.rope import ROPE_SHORTEST, RoPE2D, cos_sin, rotate
 from .encoders import N_FLAGS, I
 from .trunk import GRID, N_CODES, pointer_pairs
 
@@ -29,7 +29,6 @@ MAX_BIRTHS, MARGIN = 64, 2  # birth count classes; extra queries per frame
 MAX_EFF_SPAWNS, EFF_MARGIN = 24, 2  # spawned AoE count classes; extra queries per step
 N_EFF_SPAWN_TYPES = 16  # raw SC2 EffectData ids 0..12
 MAX_EFF_DOTS = 12  # 1 for circle AoEs, up to 11 for LurkerSpines/ThermalLances rays
-MAX_EFF_AGE = 8  # sub-tubelet spawn age classes (0 .. k - 1)
 N_PTRS = 2 + QUEUE  # engaged, parent, ord[0..QUEUE-1]
 
 
@@ -314,10 +313,20 @@ REG = (
 )
 
 
+def _rope_ptr_logits(q_lin, k_lin, x, mem, q_cs, k_cs, dh_s: int):
+    """Content + relative `RoPE2D` pointer dot-product logits `[K, n, T]`."""
+    qv = q_lin(x)
+    kv = k_lin(mem)
+    qs = rotate(qv[..., -dh_s:][:, None], q_cs).squeeze(1)
+    ks = rotate(kv[..., -dh_s:][:, None], k_cs).squeeze(1)
+    qv = torch.cat([qv[..., :-dh_s], qs], dim=-1)
+    kv = torch.cat([kv[..., :-dh_s], ks], dim=-1)
+    return torch.einsum("kqd,ktd->kqt", qv, kv).float() / math.sqrt(qv.shape[-1])
+
+
 class _CountAttnPool(nn.Module):
     """Multi-query cross-attention pooler from global context g_ctx [B, M, d] over
-    [self-sink, rows, acts, optional effs], zero-initialized at output for exact
-    warm-start compatibility."""
+    [self-sink, rows, acts, optional effs, optional ords], zero-initialized at output."""
 
     def __init__(self, d, heads=4, n_queries=4):
         super().__init__()
@@ -326,7 +335,7 @@ class _CountAttnPool(nn.Module):
         self.dh = max(8, d // heads)
         inner = self.H * self.dh
         self.q_emb = nn.Embedding(n_queries, d)
-        self.kind = nn.Embedding(4, d)  # 0: sink, 1: row, 2: act, 3: eff
+        self.kind = nn.Embedding(5, d)  # 0: sink, 1: row, 2: act, 3: eff, 4: ord
         self.qn = nn.LayerNorm(d)
         self.kn = nn.LayerNorm(d)
         self.q = nn.Linear(d, inner, bias=False)
@@ -344,6 +353,8 @@ class _CountAttnPool(nn.Module):
         amask=None,
         e_mem=None,
         emask=None,
+        o_mem=None,
+        omask=None,
     ):
         B, M, d = g_ctx.shape
         BM = B * M
@@ -372,6 +383,11 @@ class _CountAttnPool(nn.Module):
                 e_mem.reshape(BM, -1, d).to(dt) + self.kind.weight[3].to(dt)
             )
             mask_parts.append(emask.reshape(BM, -1))
+        if o_mem is not None and omask is not None and o_mem.shape[2] > 0:
+            mem_parts.append(
+                o_mem.reshape(BM, -1, d).to(dt) + self.kind.weight[4].to(dt)
+            )
+            mask_parts.append(omask.reshape(BM, -1))
         mem = torch.cat(mem_parts, dim=1)
         mmask = torch.cat(mask_parts, dim=1)
         q = self.q(self.qn(q_in)).view(BM, self.Q, self.H, self.dh).transpose(1, 2)
@@ -385,14 +401,30 @@ class _CountAttnPool(nn.Module):
         return self.out(pooled).view(B, M, d).to(g_ctx.dtype)
 
 
-class BirthHead(nn.Module):
-    """Per tubelet, how many player units appear in (f_src, f_tgt], then that many
-    queries plus a margin in a single symmetric pass: causal query self-attention +
-    final-step cross-attention over unit rows, map cells, player globals, and the
-    transition actionlet, with parent-, cell-, and placed-action-anchored spawns."""
+class _SpawnDecoderBase(nn.Module):
+    """Shared coarse-to-fine `RoPE2D` query decoder for `BirthHead` and `EffSpawnHead`,
+    attending over unit rows, map cells, globals, transition actions, and `f_src` unit
+    order-queue targets (`ord_txy`)."""
 
-    def __init__(self, d, heads, head, n_glob=3):
+    def __init__(
+        self,
+        d: int,
+        n_max: int,
+        margin: int,
+        n_abilities: int,
+        n_glob: int = 3,
+        rope_lo: float = ROPE_SHORTEST,
+    ):
         super().__init__()
+        self.d = d
+        self.dh = min(32, d)
+        self.H = max(1, d // self.dh)
+        inner = self.H * self.dh
+        n_s_heads = max(1, self.H // 2)
+        self.dh_s = max(4, ((n_s_heads * self.dh) // 4) * 4)
+        self.rope = RoPE2D(self.dh_s, lo=rope_lo, hi=256.0)
+        self.pos_fourier = mlp(self.dh_s, d)
+
         self.glob_proj = mlp(n_glob * d, d, 2 * d)
         self.row_cnt_gate = nn.Linear(d, 1)
         self.row_cnt_feat = nn.Linear(d, d)
@@ -404,16 +436,22 @@ class BirthHead(nn.Module):
         nn.init.constant_(self.act_cnt_gate.bias, -3.0)
         nn.init.zeros_(self.act_cnt_feat.weight)
         nn.init.zeros_(self.act_cnt_feat.bias)
+        self.ord_cnt_gate = nn.Linear(d, 1)
+        self.ord_cnt_feat = nn.Linear(d, d)
+        nn.init.constant_(self.ord_cnt_gate.bias, -3.0)
+        nn.init.zeros_(self.ord_cnt_feat.weight)
+        nn.init.zeros_(self.ord_cnt_feat.bias)
+
         self.cnt_pool = _CountAttnPool(d, heads=4, n_queries=4)
-        self.count = mlp(d, MAX_BIRTHS)
-        self.query = nn.Embedding(MAX_BIRTHS + MARGIN, d)
-        self.row_xy = mlp(2, d)
-        self.cell_xy = mlp(2, d)
-        self.act_xy = mlp(2, d)
-        self.kind_tag = nn.Embedding(4, d)  # 0: row, 1: cell, 2: glob, 3: act
-        self.dh = min(32, d)
-        self.H = max(1, d // self.dh)
-        inner = self.H * self.dh
+        self.count = mlp(d, n_max)
+        self.query = nn.Embedding(n_max + margin, d)
+        self.kind_tag = nn.Embedding(5, d)  # 0: row, 1: cell, 2: glob, 3: act, 4: ord
+        self.ord_abil_in = nn.Embedding(n_abilities, d)
+        self.ord_slot_in = nn.Embedding(QUEUE, d)
+        self.ord_feat_in = mlp(4, d)
+
+        self.anc_q = nn.Linear(d, d)
+        self.anc_k = nn.Linear(d, d)
         self.layers = nn.ModuleList(
             [
                 nn.ModuleDict(
@@ -436,14 +474,302 @@ class BirthHead(nn.Module):
         self.out_norm = nn.LayerNorm(d)
         self.real = nn.Linear(d, 1)
         self.owner = nn.Linear(d, 2)
+        self.cell_q, self.cell_k = nn.Linear(d, d), nn.Linear(d, d)
+        self.act_q, self.act_k = nn.Linear(d, d), nn.Linear(d, d)
+        self.ord_q, self.ord_k = nn.Linear(d, d), nn.Linear(d, d)
+
+    def _pos_cs_and_emb(self, txy: torch.Tensor, half: torch.Tensor, dt: torch.dtype):
+        lead = txy.shape[:-2]
+        T = txy.shape[-2]
+        N_b = math.prod(lead)
+        if T == 0 or N_b == 0:
+            cs = txy.new_zeros((*lead, T, self.dh_s // 2, 2), dtype=dt)
+            emb = txy.new_zeros((*lead, T, self.d), dtype=dt)
+            return cs, emb
+        xy_map = (
+            txy.detach().reshape(N_b, T, 2).float()
+            * half.detach().reshape(N_b, 1, 2).float()
+        )
+        cs = cos_sin(self.rope.angles(xy_map))
+        emb = self.pos_fourier(cs.flatten(-2).to(dt)).view(*lead, T, self.d)
+        return cs.view(*lead, T, self.dh_s // 2, 2), emb
+
+    def _encode_ord_tokens(
+        self, ord_rows, ord_abil, ord_slot, ord_feat, omask, o_pos, dt, add_tag=True
+    ):
+        n_ab = self.ord_abil_in.num_embeddings
+        om_d = omask[..., None].to(dt)
+        o_mem = (
+            ord_rows.to(dt)
+            + (
+                self.ord_abil_in(ord_abil.long().clamp(0, n_ab - 1)).to(dt)
+                + self.ord_slot_in(ord_slot.long().clamp(0, QUEUE - 1)).to(dt)
+                + self.ord_feat_in(ord_feat.to(dt))
+                + o_pos
+            )
+            * om_d
+        )
+        if add_tag:
+            o_mem = o_mem + self.kind_tag.weight[4].to(dt)
+        return o_mem
+
+    def _pool_count_ctx(
+        self,
+        glob,
+        rows,
+        rmask,
+        half,
+        acts=None,
+        amask=None,
+        anc_txy=None,
+        aplaced=None,
+        act_txy=None,
+        ord_rows=None,
+        ord_abil=None,
+        ord_slot=None,
+        ord_feat=None,
+        omask=None,
+        ord_txy=None,
+        e_mem=None,
+        emask=None,
+    ):
+        dt = (
+            torch.get_autocast_dtype("cuda")
+            if rows.is_cuda and torch.is_autocast_enabled("cuda")
+            else rows.dtype
+        )
+        g_ctx = self.glob_proj(glob.flatten(2))
+        r_mem = rows
+        if rows.shape[2] > 0:
+            gate = torch.sigmoid(self.row_cnt_gate(rows)) * rmask[..., None].to(
+                rows.dtype
+            )
+            g_ctx = g_ctx + (gate * self.row_cnt_feat(rows)).sum(2)
+            if anc_txy is not None:
+                _, r_pos = self._pos_cs_and_emb(anc_txy, half, dt)
+                r_mem = rows.to(dt) + r_pos * rmask[..., None].to(dt)
+        a_mem = acts
+        if acts is not None and amask is not None and acts.shape[2] > 0:
+            agate = torch.sigmoid(self.act_cnt_gate(acts)) * amask[..., None].to(
+                acts.dtype
+            )
+            g_ctx = g_ctx + (agate * self.act_cnt_feat(acts)).sum(2)
+            if act_txy is not None and aplaced is not None:
+                _, a_pos = self._pos_cs_and_emb(act_txy, half, dt)
+                a_mem = acts.to(dt) + a_pos * aplaced[..., None].to(dt)
+        o_mem = None
+        if (
+            ord_rows is not None
+            and omask is not None
+            and ord_txy is not None
+            and ord_rows.shape[2] > 0
+        ):
+            _, o_pos = self._pos_cs_and_emb(ord_txy, half, dt)
+            o_mem = self._encode_ord_tokens(
+                ord_rows, ord_abil, ord_slot, ord_feat, omask, o_pos, dt, add_tag=False
+            )
+            ogate = torch.sigmoid(self.ord_cnt_gate(o_mem.to(rows.dtype))) * omask[
+                ..., None
+            ].to(rows.dtype)
+            g_ctx = g_ctx + (ogate * self.ord_cnt_feat(o_mem.to(rows.dtype))).sum(2)
+        g_ctx = g_ctx + self.cnt_pool(
+            g_ctx,
+            r_mem=r_mem,
+            rmask=rmask,
+            a_mem=a_mem,
+            amask=amask,
+            e_mem=e_mem,
+            emask=emask,
+            o_mem=o_mem,
+            omask=omask,
+        )
+        return self.count(g_ctx)
+
+    def _run_decoder(
+        self,
+        glob,
+        rows,
+        rmask,
+        cells,
+        anc_txy,
+        cell_txy,
+        half,
+        acts,
+        amask,
+        aplaced,
+        act_txy,
+        n,
+        ord_rows=None,
+        ord_abil=None,
+        ord_slot=None,
+        ord_feat=None,
+        omask=None,
+        ord_txy=None,
+        extra_mem=None,
+        extra_mask=None,
+        extra_cs=None,
+        extra_txy=None,
+    ):
+        K, R, _ = rows.shape
+        S, G = cells.shape[1], glob.shape[1]
+        dev = rows.device
+        dt = (
+            torch.get_autocast_dtype("cuda")
+            if rows.is_cuda and torch.is_autocast_enabled("cuda")
+            else rows.dtype
+        )
+        rows_d, cells_d, glob_d = rows.to(dt), cells.to(dt), glob.to(dt)
+        g_ctx = self.glob_proj(glob_d.flatten(1))
+        x = g_ctx[:, None] + self.query.weight[:n][None].to(dt)
+
+        r_cs, r_pos = self._pos_cs_and_emb(anc_txy, half, dt)
+        c_cs, c_pos = self._pos_cs_and_emb(cell_txy, half, dt)
+        r_mem = rows_d + r_pos * rmask[..., None].to(dt) + self.kind_tag.weight[0].to(dt)
+        c_mem = cells_d + c_pos + self.kind_tag.weight[1].to(dt)
+        g_mem = glob_d + self.kind_tag.weight[2].to(dt)
+        g_cs = c_cs.new_zeros((K, G, self.dh_s // 2, 2))
+        g_cs[..., 0] = 1.0
+
+        c_mask = torch.ones((K, S), dtype=torch.bool, device=dev)
+        g_mask = torch.ones((K, G), dtype=torch.bool, device=dev)
+        g_unplaced = torch.zeros((K, G), dtype=torch.bool, device=dev)
+
+        mem_parts = [r_mem, c_mem, g_mem]
+        mask_parts = [rmask, c_mask, g_mask]
+        placed_parts = [rmask, c_mask, g_unplaced]
+        cs_parts = [r_cs, c_cs, g_cs]
+
+        sp_mem_parts = [c_mem]
+        sp_mask_parts = [c_mask]
+        sp_txy_parts = [cell_txy.float()]
+        if R > 0:
+            sp_mem_parts.append(r_mem)
+            sp_mask_parts.append(rmask)
+            sp_txy_parts.append(anc_txy.float())
+
+        a_mem, a_cs = None, None
+        if acts is not None and acts.shape[1] > 0:
+            a_cs, a_pos = self._pos_cs_and_emb(act_txy, half, dt)
+            a_mem = (
+                acts.to(dt)
+                + a_pos * aplaced[..., None].to(dt)
+                + self.kind_tag.weight[3].to(dt)
+            )
+            mem_parts.append(a_mem)
+            mask_parts.append(amask)
+            placed_parts.append(aplaced)
+            cs_parts.append(a_cs)
+            sp_mem_parts.append(a_mem)
+            sp_mask_parts.append(aplaced)
+            sp_txy_parts.append(act_txy.float())
+
+        o_mem, o_cs = None, None
+        if (
+            ord_rows is not None
+            and omask is not None
+            and ord_txy is not None
+            and ord_rows.shape[1] > 0
+        ):
+            o_cs, o_pos = self._pos_cs_and_emb(ord_txy, half, dt)
+            o_mem = self._encode_ord_tokens(
+                ord_rows, ord_abil, ord_slot, ord_feat, omask, o_pos, dt, add_tag=True
+            )
+            mem_parts.append(o_mem)
+            mask_parts.append(omask)
+            placed_parts.append(omask)
+            cs_parts.append(o_cs)
+            sp_mem_parts.append(o_mem)
+            sp_mask_parts.append(omask)
+            sp_txy_parts.append(ord_txy.float())
+
+        if extra_mem is not None and extra_mask is not None and extra_mem.shape[1] > 0:
+            mem_parts.append(extra_mem)
+            mask_parts.append(extra_mask)
+            placed_parts.append(extra_mask)
+            cs_parts.append(extra_cs)
+            sp_mem_parts.append(extra_mem)
+            sp_mask_parts.append(extra_mask)
+            sp_txy_parts.append(extra_txy.float())
+
+        mem = torch.cat(mem_parts, dim=1)
+        mmask = torch.cat(mask_parts, dim=1)
+        mem_placed = torch.cat(placed_parts, dim=1)
+        mem_cs = torch.cat(cs_parts, dim=1)
+
+        sp_mem = torch.cat(sp_mem_parts, dim=1)
+        sp_mask = torch.cat(sp_mask_parts, dim=1)
+        sp_txy = torch.cat(sp_txy_parts, dim=1)
+
+        inner = self.H * self.dh
+        q_cs = None
+        for lyr_i, lyr in enumerate(self.layers):
+            sq, sk, sv = (
+                lyr["sqkv"](lyr["sn"](x))
+                .view(K, n, 3, self.H, self.dh)
+                .permute(2, 0, 3, 1, 4)
+            )
+            sa = F.scaled_dot_product_attention(sq, sk, sv, is_causal=True)
+            x = x + lyr["so"](sa.transpose(1, 2).reshape(K, n, inner))
+
+            cq_raw = lyr["cq"](lyr["cn"](x))
+            ck_raw, cv_raw = lyr["ckv"](lyr["kn"](mem)).chunk(2, dim=-1)
+            if lyr_i > 0 and q_cs is not None:
+                cq_s = rotate(cq_raw[..., -self.dh_s :][:, None], q_cs).squeeze(1)
+                ck_s = rotate(ck_raw[..., -self.dh_s :][:, None], mem_cs).squeeze(
+                    1
+                ) * mem_placed[..., None].to(ck_raw.dtype)
+                cq_raw = torch.cat([cq_raw[..., : -self.dh_s], cq_s], dim=-1)
+                ck_raw = torch.cat([ck_raw[..., : -self.dh_s], ck_s], dim=-1)
+
+            cq = cq_raw.view(K, n, self.H, self.dh).transpose(1, 2)
+            ck = ck_raw.view(K, -1, self.H, self.dh).transpose(1, 2)
+            cv = cv_raw.view(K, -1, self.H, self.dh).transpose(1, 2)
+            ca = F.scaled_dot_product_attention(
+                cq, ck, cv, attn_mask=mmask[:, None, None]
+            )
+            x = x + lyr["co"](ca.transpose(1, 2).reshape(K, n, inner))
+            x = x + lyr["ff"](lyr["fn"](x))
+
+            if lyr_i == 0:
+                anc_l = (
+                    torch.einsum(
+                        "kqd,kmd->kqm", self.anc_q(x), self.anc_k(sp_mem)
+                    ).float()
+                    / math.sqrt(self.d)
+                ).masked_fill(~sp_mask[:, None], -1e4)
+                pos_0_txy = torch.einsum(
+                    "kqm,kmp->kqp", F.softmax(anc_l, dim=-1), sp_txy
+                )
+                # Detach before high-frequency RoPE2D angles (lo = 1/8 -> ~5000 rad/txy
+                # Jacobian); pos_0_txy is supervised directly via Smooth-L1 instead.
+                pos_0_map = pos_0_txy.detach() * half.detach()[:, None].float()
+                q_cs = cos_sin(self.rope.angles(pos_0_map))
+
+        x = self.out_norm(x)
+        return x, pos_0_txy, q_cs, r_mem, r_cs, c_mem, c_cs, a_mem, a_cs, o_mem, o_cs
+
+
+class BirthHead(_SpawnDecoderBase):
+    """Per tubelet, predicts how many non-Larva player units appear in `(f_src, f_tgt]`,
+    then decodes queries via coarse-to-fine `RoPE2D` cross-attention over unit rows,
+    map cells, globals, transition actions, and `f_src` order-queue targets (`ord_txy`)."""
+
+    def __init__(
+        self,
+        d,
+        heads,
+        head,
+        n_abilities: int,
+        n_glob: int = 3,
+        rope_lo: float = ROPE_SHORTEST,
+    ):
+        super().__init__(d, MAX_BIRTHS, MARGIN, n_abilities, n_glob=n_glob, rope_lo=rope_lo)
         self.init_stat = nn.Linear(d, 4)
         self.parent_q, self.parent_k, self.no_parent = (
             nn.Linear(d, d),
             nn.Linear(d, d),
             nn.Linear(d, 1),
         )
-        self.cell_q, self.cell_k = nn.Linear(d, d), nn.Linear(d, d)
-        self.act_q, self.act_k = nn.Linear(d, d), nn.Linear(d, d)
         self.pos_rel = nn.Linear(d, 2)
         self.pos_cell_rel = nn.Linear(d, 2)
         nn.init.zeros_(self.pos_rel.weight)
@@ -457,115 +783,36 @@ class BirthHead(nn.Module):
         glob,
         rows,
         rmask,
+        half,
         acts=None,
         amask=None,
         anc_txy=None,
         aplaced=None,
         act_txy=None,
+        ord_rows=None,
+        ord_abil=None,
+        ord_slot=None,
+        ord_feat=None,
+        omask=None,
+        ord_txy=None,
     ):
-        """glob [B, M, 3, d], rows [B, M, R, d], rmask [B, M, R], optional transition
-        acts [B, M, A_m, d] / amask [B, M, A_m] -> [B, M, MAX_BIRTHS]."""
-        g_ctx = self.glob_proj(glob.flatten(2))
-        r_mem = rows
-        if rows.shape[2] > 0:
-            gate = torch.sigmoid(self.row_cnt_gate(rows)) * rmask[..., None].to(
-                rows.dtype
-            )
-            g_ctx = g_ctx + (gate * self.row_cnt_feat(rows)).sum(2)
-            if anc_txy is not None:
-                r_mem = rows + self.row_xy(anc_txy.to(rows.dtype)) * rmask[
-                    ..., None
-                ].to(rows.dtype)
-        a_mem = acts
-        if acts is not None and amask is not None and acts.shape[2] > 0:
-            agate = torch.sigmoid(self.act_cnt_gate(acts)) * amask[..., None].to(
-                acts.dtype
-            )
-            g_ctx = g_ctx + (agate * self.act_cnt_feat(acts)).sum(2)
-            if act_txy is not None and aplaced is not None:
-                a_mem = acts + self.act_xy(act_txy.to(acts.dtype)) * aplaced[
-                    ..., None
-                ].to(acts.dtype)
-        g_ctx = g_ctx + self.cnt_pool(
-            g_ctx, r_mem=r_mem, rmask=rmask, a_mem=a_mem, amask=amask
-        )
-        return self.count(g_ctx)
-
-    def _run_queries(
-        self,
-        glob,
-        rows,
-        rmask,
-        cells,
-        anc_txy,
-        cell_txy,
-        acts,
-        amask,
-        aplaced,
-        act_txy,
-        n,
-    ):
-        K = rows.shape[0]
-        dt = (
-            torch.get_autocast_dtype("cuda")
-            if rows.is_cuda and torch.is_autocast_enabled("cuda")
-            else rows.dtype
-        )
-        rows_d, cells_d, glob_d = rows.to(dt), cells.to(dt), glob.to(dt)
-        g_ctx = self.glob_proj(glob_d.flatten(1))
-        x = g_ctx[:, None] + self.query.weight[:n][None].to(dt)
-        r_mem = (
-            rows_d
-            + self.row_xy(anc_txy.to(dt)) * rmask[..., None].to(dt)
-            + self.kind_tag.weight[0].to(dt)
-        )
-        c_mem = (
-            cells_d + self.cell_xy(cell_txy.to(dt)) + self.kind_tag.weight[1].to(dt)
-        )
-        g_mem = glob_d + self.kind_tag.weight[2].to(dt)
-        mem_parts = [r_mem, c_mem, g_mem]
-        mask_parts = [
+        return self._pool_count_ctx(
+            glob,
+            rows,
             rmask,
-            torch.ones(
-                K,
-                cells.shape[1] + glob.shape[1],
-                dtype=torch.bool,
-                device=rows.device,
-            ),
-        ]
-        a_mem = None
-        if acts is not None and acts.shape[1] > 0:
-            acts_d = acts.to(dt)
-            a_mem = (
-                acts_d
-                + self.act_xy(act_txy.to(dt)) * aplaced[..., None].to(dt)
-                + self.kind_tag.weight[3].to(dt)
-            )
-            mem_parts.append(a_mem)
-            mask_parts.append(amask)
-        mem = torch.cat(mem_parts, dim=1)
-        mmask = torch.cat(mask_parts, dim=1)
-        for lyr in self.layers:
-            sq, sk, sv = (
-                lyr["sqkv"](lyr["sn"](x))
-                .view(K, n, 3, self.H, self.dh)
-                .permute(2, 0, 3, 1, 4)
-            )
-            sa = F.scaled_dot_product_attention(sq, sk, sv, is_causal=True)
-            x = x + lyr["so"](sa.transpose(1, 2).reshape(K, n, self.H * self.dh))
-            cq = lyr["cq"](lyr["cn"](x)).view(K, n, self.H, self.dh).transpose(1, 2)
-            ck, cv = (
-                lyr["ckv"](lyr["kn"](mem))
-                .view(K, -1, 2, self.H, self.dh)
-                .permute(2, 0, 3, 1, 4)
-            )
-            ca = F.scaled_dot_product_attention(
-                cq, ck, cv, attn_mask=mmask[:, None, None]
-            )
-            x = x + lyr["co"](ca.transpose(1, 2).reshape(K, n, self.H * self.dh))
-            x = x + lyr["ff"](lyr["fn"](x))
-        x = self.out_norm(x)
-        return x, r_mem, c_mem, a_mem
+            half,
+            acts=acts,
+            amask=amask,
+            anc_txy=anc_txy,
+            aplaced=aplaced,
+            act_txy=act_txy,
+            ord_rows=ord_rows,
+            ord_abil=ord_abil,
+            ord_slot=ord_slot,
+            ord_feat=ord_feat,
+            omask=omask,
+            ord_txy=ord_txy,
+        )
 
     def forward(
         self,
@@ -575,18 +822,29 @@ class BirthHead(nn.Module):
         cells,
         anc_txy,
         cell_txy,
+        half,
         acts,
         amask,
         aplaced,
         act_txy,
         n,
+        ord_rows=None,
+        ord_abil=None,
+        ord_slot=None,
+        ord_feat=None,
+        omask=None,
+        ord_txy=None,
         need_fields=True,
         grad_ckpt=False,
     ):
-        """glob [K, 3, d], rows [K, R, d], rmask [K, R], cells [K, S, d],
-        anc_txy [K, R, 2], cell_txy [K, S, 2], acts [K, A_m, d], amask [K, A_m],
-        aplaced [K, A_m], act_txy [K, A_m, 2], n queries -> outputs per (step, query)."""
-        K, R, d = rows.shape
+        K, R, _ = rows.shape
+        has_act = acts is not None and acts.shape[1] > 0
+        has_ord = (
+            ord_rows is not None
+            and omask is not None
+            and ord_txy is not None
+            and ord_rows.shape[1] > 0
+        )
         if not need_fields:
             from torch.utils.checkpoint import checkpoint
 
@@ -599,40 +857,91 @@ class BirthHead(nn.Module):
             reals = []
             for s in range(0, K, chunk):
                 e = min(K, s + chunk)
-                fn = lambda g_, r_, rm_, c_, at_, ct_, ac_, am_, ap_, axy_: self.real(
-                    self._run_queries(
-                        g_, r_, rm_, c_, at_, ct_, ac_, am_, ap_, axy_, n
+                sl = slice(s, e)
+
+                def _step_real(g_, r_, c_, ac_, or_, _sl=sl):
+                    x_c = self._run_decoder(
+                        g_,
+                        r_,
+                        rmask[_sl],
+                        c_,
+                        anc_txy[_sl],
+                        cell_txy[_sl],
+                        half[_sl],
+                        ac_ if has_act else None,
+                        amask[_sl] if has_act else None,
+                        aplaced[_sl] if has_act else None,
+                        act_txy[_sl] if has_act else None,
+                        n,
+                        ord_rows=or_ if has_ord else None,
+                        ord_abil=ord_abil[_sl] if has_ord else None,
+                        ord_slot=ord_slot[_sl] if has_ord else None,
+                        ord_feat=ord_feat[_sl] if has_ord else None,
+                        omask=omask[_sl] if has_ord else None,
+                        ord_txy=ord_txy[_sl] if has_ord else None,
                     )[0]
-                ).squeeze(-1)
-                args = (
-                    glob[s:e],
-                    rows[s:e],
-                    rmask[s:e],
-                    cells[s:e],
-                    anc_txy[s:e],
-                    cell_txy[s:e],
-                    acts[s:e],
-                    amask[s:e],
-                    aplaced[s:e],
-                    act_txy[s:e],
-                )
+                    return self.real(x_c).squeeze(-1)
+
+                ac_arg = acts[sl] if has_act else rows[sl, :0, :0]
+                or_arg = ord_rows[sl] if has_ord else rows[sl, :0, :0]
                 if use_ckpt:
-                    reals.append(checkpoint(fn, *args, use_reentrant=False))
+                    reals.append(
+                        checkpoint(
+                            _step_real,
+                            glob[sl],
+                            rows[sl],
+                            cells[sl],
+                            ac_arg,
+                            or_arg,
+                            use_reentrant=False,
+                        )
+                    )
                 else:
-                    reals.append(fn(*args))
-            return None, torch.cat(reals, dim=0), None, None, None, None
-        x, r_mem, c_mem, a_mem = self._run_queries(
-            glob, rows, rmask, cells, anc_txy, cell_txy, acts, amask, aplaced, act_txy, n
+                    reals.append(_step_real(glob[sl], rows[sl], cells[sl], ac_arg, or_arg))
+            return None, torch.cat(reals, dim=0), None, None, None, None, None
+
+        (
+            x,
+            pos_0_txy,
+            q_cs,
+            r_mem,
+            r_cs,
+            c_mem,
+            c_cs,
+            a_mem,
+            a_cs,
+            o_mem,
+            o_cs,
+        ) = self._run_decoder(
+            glob,
+            rows,
+            rmask,
+            cells,
+            anc_txy,
+            cell_txy,
+            half,
+            acts,
+            amask,
+            aplaced,
+            act_txy,
+            n,
+            ord_rows=ord_rows,
+            ord_abil=ord_abil,
+            ord_slot=ord_slot,
+            ord_feat=ord_feat,
+            omask=omask,
+            ord_txy=ord_txy,
         )
         real = self.real(x).squeeze(-1)
         owner = self.owner(x)
         init_stat = self.init_stat(x)
-        parent = (
-            torch.einsum("kqd,krd->kqr", self.parent_q(x), self.parent_k(r_mem)).float()
-            / math.sqrt(d)
-        )
-        parent = parent.masked_fill(~rmask[:, None], -1e4)
-        parent = torch.cat([parent, self.no_parent(x).float()], -1)
+        if R > 0:
+            par_r = _rope_ptr_logits(
+                self.parent_q, self.parent_k, x, r_mem, q_cs, r_cs, self.dh_s
+            ).masked_fill(~rmask[:, None], -1e4)
+        else:
+            par_r = x.new_zeros((K, n, 0), dtype=torch.float32)
+        parent = torch.cat([par_r, self.no_parent(x).float()], -1)
         p_par = F.softmax(parent, dim=-1)
         w_par, w_nopar = p_par[..., :R], p_par[..., R:]
         par_xy = (
@@ -640,28 +949,32 @@ class BirthHead(nn.Module):
             if R > 0
             else x.new_zeros((K, n, 2), dtype=torch.float32)
         )
-        c_logits = (
-            torch.einsum("kqd,ksd->kqs", self.cell_q(x), self.cell_k(c_mem)).float()
-            / math.sqrt(d)
-        )
+
+        np_logits = [
+            _rope_ptr_logits(self.cell_q, self.cell_k, x, c_mem, q_cs, c_cs, self.dh_s)
+        ]
+        np_txy = [cell_txy.float()]
         if a_mem is not None and a_mem.shape[1] > 0:
-            a_logits = (
-                torch.einsum("kqd,kad->kqa", self.act_q(x), self.act_k(a_mem)).float()
-                / math.sqrt(d)
-            )
-            a_logits = a_logits.masked_fill(~aplaced[:, None], -1e4)
-            w_ca = F.softmax(torch.cat([c_logits, a_logits], dim=-1), dim=-1)
-            ca_txy = torch.cat([cell_txy.float(), act_txy.float()], dim=1)
-            nopar_xy = torch.einsum("kqm,kmp->kqp", w_ca, ca_txy)
-        else:
-            w_cell = F.softmax(c_logits, dim=-1)
-            nopar_xy = torch.einsum("kqs,ksp->kqp", w_cell, cell_txy.float())
+            a_logits = _rope_ptr_logits(
+                self.act_q, self.act_k, x, a_mem, q_cs, a_cs, self.dh_s
+            ).masked_fill(~aplaced[:, None], -1e4)
+            np_logits.append(a_logits)
+            np_txy.append(act_txy.float())
+        if o_mem is not None and o_mem.shape[1] > 0:
+            o_logits = _rope_ptr_logits(
+                self.ord_q, self.ord_k, x, o_mem, q_cs, o_cs, self.dh_s
+            ).masked_fill(~omask[:, None], -1e4)
+            np_logits.append(o_logits)
+            np_txy.append(ord_txy.float())
+        w_np = F.softmax(torch.cat(np_logits, dim=-1), dim=-1)
+        nopar_xy = torch.einsum("kqm,kmp->kqp", w_np, torch.cat(np_txy, dim=1))
+
         pos = (
             par_xy
             + (1.0 - w_nopar) * self.pos_rel(x).float()
             + w_nopar * (nopar_xy + self.pos_cell_rel(x).float())
         )
-        return x, real, pos, parent, owner, init_stat
+        return x, real, pos, pos_0_txy, parent, owner, init_stat
 
 
 def _eff_age_features(age, omega):
@@ -721,15 +1034,23 @@ class EffPersistHead(nn.Module):
         return self.persist(h).squeeze(-1), self.dxy(h)
 
 
-class EffSpawnHead(nn.Module):
+class EffSpawnHead(_SpawnDecoderBase):
     """Per tubelet, predicts how many new AoE effects (circles or collinear Lurker/
-    Colossus rays) appear in (f_src, f_tgt], then decodes queries via causal self-
-    attention + final-step cross-attention over unit rows, map cells, globals, the
-    transition actionlet, and active f_src precursor effects (e.g. LiberatorZoneSetup ->
-    LiberatorZone, TemporalFieldGrowing -> TemporalField)."""
+    Colossus rays) appear by `f_tgt`, then decodes queries via coarse-to-fine `RoPE2D`
+    cross-attention over unit rows, map cells, globals, transition actions, `f_src`
+    order-queue targets (`ord_txy`), and active `f_src` precursor effects."""
 
-    def __init__(self, d, heads, n_glob=3):
-        super().__init__()
+    def __init__(
+        self,
+        d,
+        heads,
+        n_abilities: int,
+        n_glob: int = 3,
+        rope_lo: float = ROPE_SHORTEST,
+    ):
+        super().__init__(
+            d, MAX_EFF_SPAWNS, EFF_MARGIN, n_abilities, n_glob=n_glob, rope_lo=rope_lo
+        )
         self.register_buffer(
             "age_omega",
             2.0
@@ -737,64 +1058,18 @@ class EffSpawnHead(nn.Module):
             / torch.tensor([4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0]),
             persistent=False,
         )
-        self.glob_proj = mlp(n_glob * d, d, 2 * d)
-        self.row_cnt_gate = nn.Linear(d, 1)
-        self.row_cnt_feat = nn.Linear(d, d)
-        nn.init.constant_(self.row_cnt_gate.bias, -3.0)
-        nn.init.zeros_(self.row_cnt_feat.weight)
-        nn.init.zeros_(self.row_cnt_feat.bias)
-        self.act_cnt_gate = nn.Linear(d, 1)
-        self.act_cnt_feat = nn.Linear(d, d)
-        nn.init.constant_(self.act_cnt_gate.bias, -3.0)
-        nn.init.zeros_(self.act_cnt_feat.weight)
-        nn.init.zeros_(self.act_cnt_feat.bias)
-        self.cnt_pool = _CountAttnPool(d, heads=4, n_queries=4)
-        self.count = mlp(d, MAX_EFF_SPAWNS)
         with torch.no_grad():
             self.count[-1].bias[0] = 2.5
-        self.query = nn.Embedding(MAX_EFF_SPAWNS + EFF_MARGIN, d)
-        self.row_xy = mlp(2, d)
-        self.cell_xy = mlp(2, d)
-        self.act_xy = mlp(2, d)
-        self.eff_xy = mlp(2, d)
+        nn.init.constant_(self.real.bias, -1.5)
         self.eff_type_in = nn.Embedding(N_EFF_SPAWN_TYPES, d)
         self.eff_age_in = mlp(18, d, d)
-        self.kind_tag = nn.Embedding(4, d)  # 0: row, 1: cell, 2: glob, 3: act
         self.eff_kind_tag = nn.Parameter(torch.zeros(d))
         nn.init.normal_(self.eff_kind_tag, std=0.02)
-        self.dh = min(32, d)
-        self.H = max(1, d // self.dh)
-        inner = self.H * self.dh
-        self.layers = nn.ModuleList(
-            [
-                nn.ModuleDict(
-                    dict(
-                        sn=nn.LayerNorm(d),
-                        sqkv=nn.Linear(d, 3 * inner),
-                        so=nn.Linear(inner, d),
-                        cn=nn.LayerNorm(d),
-                        kn=nn.LayerNorm(d),
-                        cq=nn.Linear(d, inner),
-                        ckv=nn.Linear(d, 2 * inner),
-                        co=nn.Linear(inner, d),
-                        fn=nn.LayerNorm(d),
-                        ff=mlp(d, d, 4 * d),
-                    )
-                )
-                for _ in range(2)
-            ]
-        )
-        self.out_norm = nn.LayerNorm(d)
-        self.real = nn.Linear(d, 1)
-        nn.init.constant_(self.real.bias, -1.5)
+
         self.eff_type = nn.Linear(d, N_EFF_SPAWN_TYPES)
-        self.owner = nn.Linear(d, 2)
         self.views = nn.Linear(d, 2)
         self.n_dots = nn.Linear(d, MAX_EFF_DOTS)
-        self.age = nn.Linear(d, MAX_EFF_AGE)
         self.row_q, self.row_k = nn.Linear(d, d), nn.Linear(d, d)
-        self.cell_q, self.cell_k = nn.Linear(d, d), nn.Linear(d, d)
-        self.act_q, self.act_k = nn.Linear(d, d), nn.Linear(d, d)
         self.eff_q, self.eff_k = nn.Linear(d, d), nn.Linear(d, d)
         nn.init.zeros_(self.eff_q.weight)
         nn.init.zeros_(self.eff_q.bias)
@@ -806,14 +1081,16 @@ class EffSpawnHead(nn.Module):
         nn.init.zeros_(self.ray_dxy.weight)
         nn.init.zeros_(self.ray_dxy.bias)
 
-    def _encode_eff_mem(self, effs, emask, eff_txy, eff_ty, eff_age, dt, add_tag=True):
-        e_d = effs.to(dt)
+    def _encode_eff_mem(
+        self, effs, emask, eff_txy, eff_ty, eff_age, half, dt, add_tag=True
+    ):
+        e_cs, e_pos = self._pos_cs_and_emb(eff_txy, half, dt)
         af = _eff_age_features(eff_age, self.age_omega).to(dt)
         em_d = emask[..., None].to(dt)
         e_mem = (
-            e_d
+            effs.to(dt)
             + (
-                self.eff_xy(eff_txy.to(dt))
+                e_pos
                 + self.eff_type_in(eff_ty.long().clamp(0, N_EFF_SPAWN_TYPES - 1)).to(dt)
                 + self.eff_age_in(af)
             )
@@ -821,45 +1098,31 @@ class EffSpawnHead(nn.Module):
         )
         if add_tag:
             e_mem = e_mem + self.eff_kind_tag.to(dt)
-        return e_mem
+        return e_cs, e_mem
 
     def predict_count(
         self,
         glob,
         rows,
         rmask,
+        half,
         acts=None,
         amask=None,
         anc_txy=None,
         aplaced=None,
         act_txy=None,
+        ord_rows=None,
+        ord_abil=None,
+        ord_slot=None,
+        ord_feat=None,
+        omask=None,
+        ord_txy=None,
         effs=None,
         emask=None,
         eff_txy=None,
         eff_ty=None,
         eff_age=None,
     ):
-        g_ctx = self.glob_proj(glob.flatten(2))
-        r_mem = rows
-        if rows.shape[2] > 0:
-            gate = torch.sigmoid(self.row_cnt_gate(rows)) * rmask[..., None].to(
-                rows.dtype
-            )
-            g_ctx = g_ctx + (gate * self.row_cnt_feat(rows)).sum(2)
-            if anc_txy is not None:
-                r_mem = rows + self.row_xy(anc_txy.to(rows.dtype)) * rmask[
-                    ..., None
-                ].to(rows.dtype)
-        a_mem = acts
-        if acts is not None and amask is not None and acts.shape[2] > 0:
-            agate = torch.sigmoid(self.act_cnt_gate(acts)) * amask[..., None].to(
-                acts.dtype
-            )
-            g_ctx = g_ctx + (agate * self.act_cnt_feat(acts)).sum(2)
-            if act_txy is not None and aplaced is not None:
-                a_mem = acts + self.act_xy(act_txy.to(acts.dtype)) * aplaced[
-                    ..., None
-                ].to(acts.dtype)
         e_mem = None
         if (
             effs is not None
@@ -874,114 +1137,28 @@ class EffSpawnHead(nn.Module):
                 if rows.is_cuda and torch.is_autocast_enabled("cuda")
                 else rows.dtype
             )
-            e_mem = self._encode_eff_mem(
-                effs, emask, eff_txy, eff_ty, eff_age, dt, add_tag=False
+            _, e_mem = self._encode_eff_mem(
+                effs, emask, eff_txy, eff_ty, eff_age, half, dt, add_tag=False
             )
-        g_ctx = g_ctx + self.cnt_pool(
-            g_ctx,
-            r_mem=r_mem,
-            rmask=rmask,
-            a_mem=a_mem,
+        return self._pool_count_ctx(
+            glob,
+            rows,
+            rmask,
+            half,
+            acts=acts,
             amask=amask,
+            anc_txy=anc_txy,
+            aplaced=aplaced,
+            act_txy=act_txy,
+            ord_rows=ord_rows,
+            ord_abil=ord_abil,
+            ord_slot=ord_slot,
+            ord_feat=ord_feat,
+            omask=omask,
+            ord_txy=ord_txy,
             e_mem=e_mem,
             emask=emask,
         )
-        return self.count(g_ctx)
-
-    def _run_queries(
-        self,
-        glob,
-        rows,
-        rmask,
-        cells,
-        anc_txy,
-        cell_txy,
-        acts,
-        amask,
-        aplaced,
-        act_txy,
-        n,
-        effs=None,
-        emask=None,
-        eff_txy=None,
-        eff_ty=None,
-        eff_age=None,
-    ):
-        K = rows.shape[0]
-        dt = (
-            torch.get_autocast_dtype("cuda")
-            if rows.is_cuda and torch.is_autocast_enabled("cuda")
-            else rows.dtype
-        )
-        rows_d, cells_d, glob_d = rows.to(dt), cells.to(dt), glob.to(dt)
-        g_ctx = self.glob_proj(glob_d.flatten(1))
-        x = g_ctx[:, None] + self.query.weight[:n][None].to(dt)
-        r_mem = (
-            rows_d
-            + self.row_xy(anc_txy.to(dt)) * rmask[..., None].to(dt)
-            + self.kind_tag.weight[0].to(dt)
-        )
-        c_mem = (
-            cells_d + self.cell_xy(cell_txy.to(dt)) + self.kind_tag.weight[1].to(dt)
-        )
-        g_mem = glob_d + self.kind_tag.weight[2].to(dt)
-        mem_parts = [r_mem, c_mem, g_mem]
-        mask_parts = [
-            rmask,
-            torch.ones(
-                K,
-                cells.shape[1] + glob.shape[1],
-                dtype=torch.bool,
-                device=rows.device,
-            ),
-        ]
-        a_mem = None
-        if acts is not None and acts.shape[1] > 0:
-            acts_d = acts.to(dt)
-            a_mem = (
-                acts_d
-                + self.act_xy(act_txy.to(dt)) * aplaced[..., None].to(dt)
-                + self.kind_tag.weight[3].to(dt)
-            )
-            mem_parts.append(a_mem)
-            mask_parts.append(amask)
-        e_mem = None
-        if (
-            effs is not None
-            and emask is not None
-            and eff_txy is not None
-            and eff_ty is not None
-            and eff_age is not None
-            and effs.shape[1] > 0
-        ):
-            e_mem = self._encode_eff_mem(
-                effs, emask, eff_txy, eff_ty, eff_age, dt, add_tag=True
-            )
-            mem_parts.append(e_mem)
-            mask_parts.append(emask)
-        mem = torch.cat(mem_parts, dim=1)
-        mmask = torch.cat(mask_parts, dim=1)
-        for lyr in self.layers:
-            sq, sk, sv = (
-                lyr["sqkv"](lyr["sn"](x))
-                .view(K, n, 3, self.H, self.dh)
-                .permute(2, 0, 3, 1, 4)
-            )
-            sa = F.scaled_dot_product_attention(sq, sk, sv, is_causal=True)
-            x = x + lyr["so"](sa.transpose(1, 2).reshape(K, n, self.H * self.dh))
-            cq = lyr["cq"](lyr["cn"](x)).view(K, n, self.H, self.dh).transpose(1, 2)
-            ck, cv = (
-                lyr["ckv"](lyr["kn"](mem))
-                .view(K, -1, 2, self.H, self.dh)
-                .permute(2, 0, 3, 1, 4)
-            )
-            ca = F.scaled_dot_product_attention(
-                cq, ck, cv, attn_mask=mmask[:, None, None]
-            )
-            x = x + lyr["co"](ca.transpose(1, 2).reshape(K, n, self.H * self.dh))
-            x = x + lyr["ff"](lyr["fn"](x))
-        x = self.out_norm(x)
-        return x, r_mem, c_mem, a_mem, e_mem
 
     def forward(
         self,
@@ -991,11 +1168,18 @@ class EffSpawnHead(nn.Module):
         cells,
         anc_txy,
         cell_txy,
+        half,
         acts,
         amask,
         aplaced,
         act_txy,
         n,
+        ord_rows=None,
+        ord_abil=None,
+        ord_slot=None,
+        ord_feat=None,
+        omask=None,
+        ord_txy=None,
         effs=None,
         emask=None,
         eff_txy=None,
@@ -1004,7 +1188,14 @@ class EffSpawnHead(nn.Module):
         need_fields=True,
         grad_ckpt=False,
     ):
-        K, R, d = rows.shape
+        K, R, _ = rows.shape
+        has_act = acts is not None and acts.shape[1] > 0
+        has_ord = (
+            ord_rows is not None
+            and omask is not None
+            and ord_txy is not None
+            and ord_rows.shape[1] > 0
+        )
         has_eff = (
             effs is not None
             and emask is not None
@@ -1012,6 +1203,11 @@ class EffSpawnHead(nn.Module):
             and eff_ty is not None
             and eff_age is not None
             and effs.shape[1] > 0
+        )
+        dt = (
+            torch.get_autocast_dtype("cuda")
+            if rows.is_cuda and torch.is_autocast_enabled("cuda")
+            else rows.dtype
         )
         if not need_fields:
             from torch.utils.checkpoint import checkpoint
@@ -1025,124 +1221,149 @@ class EffSpawnHead(nn.Module):
             reals = []
             for s in range(0, K, chunk):
                 e = min(K, s + chunk)
-                if has_eff:
-                    fn = (
-                        lambda g_, r_, rm_, c_, at_, ct_, ac_, am_, ap_, axy_, ef_, em_, etxy_, ety_, eag_: self.real(
-                            self._run_queries(
-                                g_,
-                                r_,
-                                rm_,
-                                c_,
-                                at_,
-                                ct_,
-                                ac_,
-                                am_,
-                                ap_,
-                                axy_,
-                                n,
-                                effs=ef_,
-                                emask=em_,
-                                eff_txy=etxy_,
-                                eff_ty=ety_,
-                                eff_age=eag_,
-                            )[0]
-                        ).squeeze(
-                            -1
+                sl = slice(s, e)
+
+                def _step_real(g_, r_, c_, ac_, or_, ef_, _sl=sl):
+                    e_cs_c, e_mem_c = (
+                        self._encode_eff_mem(
+                            ef_,
+                            emask[_sl],
+                            eff_txy[_sl],
+                            eff_ty[_sl],
+                            eff_age[_sl],
+                            half[_sl],
+                            dt,
+                            add_tag=True,
+                        )
+                        if has_eff
+                        else (None, None)
+                    )
+                    x_c = self._run_decoder(
+                        g_,
+                        r_,
+                        rmask[_sl],
+                        c_,
+                        anc_txy[_sl],
+                        cell_txy[_sl],
+                        half[_sl],
+                        ac_ if has_act else None,
+                        amask[_sl] if has_act else None,
+                        aplaced[_sl] if has_act else None,
+                        act_txy[_sl] if has_act else None,
+                        n,
+                        ord_rows=or_ if has_ord else None,
+                        ord_abil=ord_abil[_sl] if has_ord else None,
+                        ord_slot=ord_slot[_sl] if has_ord else None,
+                        ord_feat=ord_feat[_sl] if has_ord else None,
+                        omask=omask[_sl] if has_ord else None,
+                        ord_txy=ord_txy[_sl] if has_ord else None,
+                        extra_mem=e_mem_c,
+                        extra_mask=emask[_sl] if has_eff else None,
+                        extra_cs=e_cs_c,
+                        extra_txy=eff_txy[_sl] if has_eff else None,
+                    )[0]
+                    return self.real(x_c).squeeze(-1)
+
+                ac_arg = acts[sl] if has_act else rows[sl, :0, :0]
+                or_arg = ord_rows[sl] if has_ord else rows[sl, :0, :0]
+                ef_arg = effs[sl] if has_eff else rows[sl, :0, :0]
+                if use_ckpt:
+                    reals.append(
+                        checkpoint(
+                            _step_real,
+                            glob[sl],
+                            rows[sl],
+                            cells[sl],
+                            ac_arg,
+                            or_arg,
+                            ef_arg,
+                            use_reentrant=False,
                         )
                     )
-                    args = (
-                        glob[s:e],
-                        rows[s:e],
-                        rmask[s:e],
-                        cells[s:e],
-                        anc_txy[s:e],
-                        cell_txy[s:e],
-                        acts[s:e],
-                        amask[s:e],
-                        aplaced[s:e],
-                        act_txy[s:e],
-                        effs[s:e],
-                        emask[s:e],
-                        eff_txy[s:e],
-                        eff_ty[s:e],
-                        eff_age[s:e],
-                    )
                 else:
-                    fn = lambda g_, r_, rm_, c_, at_, ct_, ac_, am_, ap_, axy_: self.real(
-                        self._run_queries(
-                            g_, r_, rm_, c_, at_, ct_, ac_, am_, ap_, axy_, n
-                        )[0]
-                    ).squeeze(-1)
-                    args = (
-                        glob[s:e],
-                        rows[s:e],
-                        rmask[s:e],
-                        cells[s:e],
-                        anc_txy[s:e],
-                        cell_txy[s:e],
-                        acts[s:e],
-                        amask[s:e],
-                        aplaced[s:e],
-                        act_txy[s:e],
+                    reals.append(
+                        _step_real(glob[sl], rows[sl], cells[sl], ac_arg, or_arg, ef_arg)
                     )
-                if use_ckpt:
-                    reals.append(checkpoint(fn, *args, use_reentrant=False))
-                else:
-                    reals.append(fn(*args))
             return None, torch.cat(reals, dim=0), None, None, None, None, None, None, None
 
-        x, r_mem, c_mem, a_mem, e_mem = self._run_queries(
+        e_cs, e_mem = (
+            self._encode_eff_mem(
+                effs, emask, eff_txy, eff_ty, eff_age, half, dt, add_tag=True
+            )
+            if has_eff
+            else (None, None)
+        )
+        (
+            x,
+            pos_0_txy,
+            q_cs,
+            r_mem,
+            r_cs,
+            c_mem,
+            c_cs,
+            a_mem,
+            a_cs,
+            o_mem,
+            o_cs,
+        ) = self._run_decoder(
             glob,
             rows,
             rmask,
             cells,
             anc_txy,
             cell_txy,
+            half,
             acts,
             amask,
             aplaced,
             act_txy,
             n,
-            effs=effs,
-            emask=emask,
-            eff_txy=eff_txy,
-            eff_ty=eff_ty,
-            eff_age=eff_age,
+            ord_rows=ord_rows,
+            ord_abil=ord_abil,
+            ord_slot=ord_slot,
+            ord_feat=ord_feat,
+            omask=omask,
+            ord_txy=ord_txy,
+            extra_mem=e_mem,
+            extra_mask=emask if has_eff else None,
+            extra_cs=e_cs,
+            extra_txy=eff_txy if has_eff else None,
         )
         real = self.real(x).squeeze(-1)
         eff_type = self.eff_type(x)
         owner = self.owner(x)
         views = self.views(x)
         n_dots = self.n_dots(x)
-        age = self.age(x)
         ray_dxy = self.ray_dxy(x).float()
 
         logit_parts = []
         txy_parts = []
         if R > 0:
-            r_logits = (
-                torch.einsum("kqd,krd->kqr", self.row_q(x), self.row_k(r_mem)).float()
-                / math.sqrt(d)
+            r_logits = _rope_ptr_logits(
+                self.row_q, self.row_k, x, r_mem, q_cs, r_cs, self.dh_s
             ).masked_fill(~rmask[:, None], -1e4)
             logit_parts.append(r_logits)
             txy_parts.append(anc_txy.float())
-        c_logits = (
-            torch.einsum("kqd,ksd->kqs", self.cell_q(x), self.cell_k(c_mem)).float()
-            / math.sqrt(d)
+        c_logits = _rope_ptr_logits(
+            self.cell_q, self.cell_k, x, c_mem, q_cs, c_cs, self.dh_s
         )
         logit_parts.append(c_logits)
         txy_parts.append(cell_txy.float())
         if a_mem is not None and a_mem.shape[1] > 0:
-            a_logits = (
-                torch.einsum("kqd,kad->kqa", self.act_q(x), self.act_k(a_mem)).float()
-                / math.sqrt(d)
+            a_logits = _rope_ptr_logits(
+                self.act_q, self.act_k, x, a_mem, q_cs, a_cs, self.dh_s
             ).masked_fill(~aplaced[:, None], -1e4)
             logit_parts.append(a_logits)
             txy_parts.append(act_txy.float())
+        if o_mem is not None and o_mem.shape[1] > 0:
+            o_logits = _rope_ptr_logits(
+                self.ord_q, self.ord_k, x, o_mem, q_cs, o_cs, self.dh_s
+            ).masked_fill(~omask[:, None], -1e4)
+            logit_parts.append(o_logits)
+            txy_parts.append(ord_txy.float())
         if e_mem is not None and e_mem.shape[1] > 0:
             e_logits = (
-                torch.einsum("kqd,ked->kqe", self.eff_q(x), self.eff_k(e_mem)).float()
-                / math.sqrt(d)
+                _rope_ptr_logits(self.eff_q, self.eff_k, x, e_mem, q_cs, e_cs, self.dh_s)
                 + self.eff_ptr_bias.float()
             ).masked_fill(~emask[:, None], -1e4)
             logit_parts.append(e_logits)
@@ -1150,7 +1371,7 @@ class EffSpawnHead(nn.Module):
         w_rca = F.softmax(torch.cat(logit_parts, dim=-1), dim=-1)
         rca_txy = torch.cat(txy_parts, dim=1)
         start_pos = torch.einsum("kqm,kmp->kqp", w_rca, rca_txy) + self.pos_rel(x).float()
-        return x, real, start_pos, ray_dxy, eff_type, owner, views, n_dots, age
+        return x, real, start_pos, pos_0_txy, ray_dxy, eff_type, owner, views, n_dots
 
 
 class RecipientHead(nn.Module):

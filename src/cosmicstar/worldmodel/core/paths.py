@@ -20,7 +20,7 @@ GAMEDATA_DIR = "data/worldmodel/gamedata"
 ASSETS_DIR = "data/worldmodel/assets"
 
 DEFAULT_L0_CKPT = (
-    "data/worldmodel/runs/physics_l0_tubelet_d256_4pillars_10k/model_step10000.pt"
+    "data/worldmodel/runs/physics_l0_tubelet_d256_dh128_r8_ord_f224_10k/model_step10000.pt"
 )
 
 

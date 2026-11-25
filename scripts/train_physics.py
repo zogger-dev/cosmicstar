@@ -295,6 +295,16 @@ def load_init_weights(model, path):
             2 + len(physics.REG_LEGACY_NAMES)
         ):
             load_sd[k] = src_v[reg_keep]
+        elif (
+            ck_key.endswith(("cnt_pool.kind.weight", "kind_tag.weight"))
+            and src_v.ndim == 2
+            and cur_v.ndim == 2
+            and src_v.shape[1] == cur_v.shape[1]
+            and src_v.shape[0] < cur_v.shape[0]
+        ):
+            merged = cur_v.detach().cpu().clone()
+            merged[: src_v.shape[0]] = src_v
+            load_sd[k] = merged
     missing, _ = model.load_state_dict(load_sd, strict=False)
     print(
         json.dumps(
@@ -478,7 +488,7 @@ def main():
         help="the epoch plan's seed: offsets, order and swaps",
     )
     ap.add_argument("--eval_seqs", type=int, default=4)
-    ap.add_argument("--frames", type=int, default=56)
+    ap.add_argument("--frames", type=int, default=224)
     ap.add_argument("--accum", type=int, default=2)
     ap.add_argument("--steps", type=int, default=40000)
     ap.add_argument(

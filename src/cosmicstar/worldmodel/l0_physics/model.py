@@ -121,9 +121,13 @@ class Physics(PhysicsLossesMixin, nn.Module):
         nn.init.zeros_(self.g[-1].weight)
         nn.init.zeros_(self.g[-1].bias)
         self.head = RowHead(h_dim, vocab.n_units, vocab.n_abilities, rope_lo=rope_lo)
-        self.births = BirthHead(h_dim, kw.get("heads", 8), self.head)
+        self.births = BirthHead(
+            h_dim, kw.get("heads", 8), self.head, vocab.n_abilities, rope_lo=rope_lo
+        )
         self.eff_persist = EffPersistHead(h_dim)
-        self.eff_spawns = EffSpawnHead(h_dim, kw.get("heads", 8))
+        self.eff_spawns = EffSpawnHead(
+            h_dim, kw.get("heads", 8), vocab.n_abilities, rope_lo=rope_lo
+        )
         self.map_dec = MapDecoder(h_dim, C_DYNAMIC)
         self.map_src_mlp = mlp(
             h_dim + self.map_dec.fourier.out_dim(2) + C_DYNAMIC, C_DYNAMIC, 128
@@ -217,9 +221,20 @@ class Physics(PhysicsLossesMixin, nn.Module):
         bi, ui, ri = torch.nonzero(sc, as_tuple=True)
         raw, raw_logs = self.raw_losses(p, s, b, sc, bi, ui, ri, f_src, f_tgt)
         logs.update(raw_logs)
-        brth, blogs = self.birth_losses(nxt, out["act"], b, f_src, f_tgt)
+        rmask_src = b["mask"][:, f_src]
+        anc_xy_src = torch.stack([b["x"][:, f_src], b["y"][:, f_src]], -1).float()
+        anc_txy_src = (
+            (anc_xy_src - b["center"][:, None, None].float())
+            / b["half"][:, None, None].float()
+        ) * rmask_src[..., None].float()
+        src_orders = self._extract_src_orders(b, s, anc_txy_src, rmask_src, f_src)
+        brth, blogs = self.birth_losses(
+            nxt, out["act"], b, f_src, f_tgt, src_orders=src_orders
+        )
         logs.update(blogs)
-        eff_l, elogs = self.effect_losses(nxt, out["act"], b, f_src, f_tgt)
+        eff_l, elogs = self.effect_losses(
+            nxt, out["act"], b, f_src, f_tgt, src_orders=src_orders
+        )
         logs.update(elogs)
         mp, probe_pb, mlogs = self.map_loss(
             nxt["cells"], clean["cells"][:, m_start:m_end], b, f_src, f_tgt

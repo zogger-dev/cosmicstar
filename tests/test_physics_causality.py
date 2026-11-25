@@ -394,13 +394,95 @@ def check_mode(tubelet):
         )
         model.zero_grad(set_to_none=True)
 
-        # Full forward + backward including a player birth, a persisting GuardianShield,
-        # a spawned PsiStorm circle, and a spawned 9-dot LurkerSpines collinear ray
+        # Full forward + backward including a non-Larva player birth, a queued order
+        # target at f_s0, a persisting GuardianShield, a spawned PsiStorm circle, and
+        # a spawned 9-dot LurkerSpines collinear ray
         b_grad = {k_: v.clone() for k_, v in b.items()}
         f_s0 = int(f_src[0].item())
         f_b = int(f_tgt[0].item())
+        F_tot, R_tot = b_grad["mask"].shape[1], b_grad["mask"].shape[2]
+
+        # Verify Larva position loss is strictly 0.0 and Larva births are ignored
+        f_sl = int(f_src[-1].item())
+        f_tl = int(f_tgt[-1].item())
+        live_sl = b_grad["mask"][0, f_sl] & b_grad["alive"][0, f_sl] & b_grad["mask"][0, f_tl]
+        live_rl = live_sl.nonzero().flatten()
+        live_s0 = b_grad["mask"][0, f_s0] & b_grad["alive"][0, f_s0] & b_grad["mask"][0, f_b]
+        live_r0 = live_s0.nonzero().flatten()
+        if len(live_rl):
+            r_lv = int(live_rl[0])
+            b_lv1 = {k_: v.clone() for k_, v in b_grad.items()}
+            b_lv1["rtype"][0, f_sl, r_lv] = model.larva
+            b_lv1["rtype"][0, f_tl, r_lv] = model.larva
+            b_lv2 = {k_: v.clone() for k_, v in b_lv1.items()}
+            b_lv2["x"][0, f_tl, r_lv] += 12.5
+            b_lv2["y"][0, f_tl, r_lv] -= 9.25
+            with torch.no_grad():
+                _, logs_lv1 = model(b_lv1)
+                _, logs_lv2 = model(b_lv2)
+            lv_pos_leak = abs(float(logs_lv1["pos"] - logs_lv2["pos"]))
+            print(f"larva pos loss leak: {lv_pos_leak:.0e}", flush=True)
+            assert lv_pos_leak == 0.0, f"larva position loss was not zeroed: {lv_pos_leak}"
+
+            # Adding a synthetic Larva birth must not change birth_count loss
+            b_lvb = {k_: v.clone() for k_, v in b_lv1.items()}
+            b_lvb["birth_count"][0, f_tl - 1] += 1
+            b_lvb["birth_b"] = torch.cat([b_lvb["birth_b"], torch.tensor([0])])
+            b_lvb["birth_f"] = torch.cat([b_lvb["birth_f"], torch.tensor([f_tl])])
+            b_lvb["birth_r"] = torch.cat([b_lvb["birth_r"], torch.tensor([r_lv])])
+            b_lvb["birth_p"] = torch.cat([b_lvb["birth_p"], torch.tensor([-1])])
+            with torch.no_grad():
+                _, logs_lvb = model(b_lvb)
+            lv_birth_leak = abs(float(logs_lv1["birth_count"] - logs_lvb["birth_count"]))
+            print(f"larva birth loss leak: {lv_birth_leak:.0e}", flush=True)
+            assert lv_birth_leak == 0.0, f"larva birth was not excluded: {lv_birth_leak}"
+
+        # Verify order-queue causality: non-anchor frame orders & future tubelet orders never leak
+        if len(f_src) >= 2 and len(live_r0):
+            r_ord = int(live_r0[0])
+            f_slast = int(f_src[-1].item())
+            b_oc1 = {k_: v.clone() for k_, v in b_grad.items()}
+            b_oc2 = {k_: v.clone() for k_, v in b_grad.items()}
+            # Inject an order at a future anchor frame f_slast (and if k > 1, a non-anchor frame f_s0 - 1)
+            extra_at = [f_slast * R_tot + r_ord]
+            if k > 1 and f_s0 > 0:
+                extra_at.append((f_s0 - 1) * R_tot + r_ord)
+            n_ex = len(extra_at)
+            b_oc2["ord_at"] = torch.cat([b_oc2["ord_at"], torch.tensor(extra_at, dtype=torch.long)])
+            b_oc2["ord_abil"] = torch.cat([b_oc2["ord_abil"], torch.ones(n_ex, dtype=torch.long)])
+            b_oc2["ord_slot"] = torch.cat([b_oc2["ord_slot"], torch.ones(n_ex, dtype=torch.long)])
+            b_oc2["ord_in_q"] = torch.cat([b_oc2["ord_in_q"], torch.ones(n_ex, dtype=torch.bool)])
+            b_oc2["ord_trow"] = torch.cat([b_oc2["ord_trow"], torch.full((n_ex,), -1, dtype=torch.long)])
+            b_oc2["ord_feat"] = torch.cat(
+                [b_oc2["ord_feat"], torch.tensor([[0.35, -0.25, 0.0, 0.0]] * n_ex)]
+            )
+            with torch.no_grad():
+                _, u_oc = model.enc(b_oc1)
+                nxt_oc = {k_: v[:, m_start:m_end] for k_, v in u_oc.items() if k_ != "act"}
+                rm_oc = b_oc1["mask"][:, f_src]
+                ax_oc = (
+                    (torch.stack([b_oc1["x"][:, f_src], b_oc1["y"][:, f_src]], -1).float() - b_oc1["center"][:, None, None].float())
+                    / b_oc1["half"][:, None, None].float()
+                ) * rm_oc[..., None].float()
+                half_oc = b_oc1["half"][:, None].expand(1, len(f_src), 2).float()
+                so1 = model._extract_src_orders(b_oc1, nxt_oc["ent"], ax_oc, rm_oc, f_src)
+                so2 = model._extract_src_orders(b_oc2, nxt_oc["ent"], ax_oc, rm_oc, f_src)
+                bc1 = model.births.predict_count(
+                    nxt_oc["glob"], nxt_oc["ent"], rm_oc, half_oc, anc_txy=ax_oc,
+                    ord_rows=so1[0], ord_abil=so1[1], ord_slot=so1[2], ord_feat=so1[3], omask=so1[4], ord_txy=so1[5],
+                )
+                bc2 = model.births.predict_count(
+                    nxt_oc["glob"], nxt_oc["ent"], rm_oc, half_oc, anc_txy=ax_oc,
+                    ord_rows=so2[0], ord_abil=so2[1], ord_slot=so2[2], ord_feat=so2[3], omask=so2[4], ord_txy=so2[5],
+                )
+                ord_bwd_leak = (bc1[:, :-1] - bc2[:, :-1]).abs().max().item()
+                print(f"ord token backward/non-anchor leak: {ord_bwd_leak:.0e}", flush=True)
+                assert ord_bwd_leak < tol
+
         p_rows = (
-            (b_grad["owner"][0] != physics_data.NEUTRAL) & b_grad["mask"][0, f_b]
+            (b_grad["owner"][0] != physics_data.NEUTRAL)
+            & b_grad["mask"][0, f_b]
+            & (b_grad["rtype"][0, f_b] != model.larva)
         ).nonzero().flatten()
         if len(p_rows):
             r_b = int(p_rows[0])
@@ -409,6 +491,19 @@ def check_mode(tubelet):
             b_grad["birth_f"] = torch.cat([b_grad["birth_f"], torch.tensor([f_b])])
             b_grad["birth_r"] = torch.cat([b_grad["birth_r"], torch.tensor([r_b])])
             b_grad["birth_p"] = torch.cat([b_grad["birth_p"], torch.tensor([-1])])
+
+        # Inject a queued point-targeted order (slot=1) on a live unit at f_s0
+        if len(live_r0):
+            r_q = int(live_r0[0])
+            at_q = torch.tensor([f_s0 * R_tot + r_q], dtype=torch.long)
+            b_grad["ord_at"] = torch.cat([b_grad["ord_at"], at_q])
+            b_grad["ord_abil"] = torch.cat([b_grad["ord_abil"], torch.tensor([1], dtype=torch.long)])
+            b_grad["ord_slot"] = torch.cat([b_grad["ord_slot"], torch.tensor([1], dtype=torch.long)])
+            b_grad["ord_in_q"] = torch.cat([b_grad["ord_in_q"], torch.tensor([True])])
+            b_grad["ord_trow"] = torch.cat([b_grad["ord_trow"], torch.tensor([-1], dtype=torch.long)])
+            b_grad["ord_feat"] = torch.cat(
+                [b_grad["ord_feat"], torch.tensor([[-0.15, 0.25, 0.0, 0.0]], dtype=torch.float32)]
+            )
 
         X_add = 12
         pad_eg = lambda t_, val=0: (
@@ -471,7 +566,13 @@ def check_mode(tubelet):
             ("map_stay", model.map_stay),
             ("stay_type", model.head.stay_type),
             ("births.cnt_pool", model.births.cnt_pool),
+            ("births.anc_q", model.births.anc_q),
+            ("births.ord_q", model.births.ord_q),
+            ("births.ord_feat_in", model.births.ord_feat_in),
             ("eff_spawns.cnt_pool", model.eff_spawns.cnt_pool),
+            ("eff_spawns.anc_q", model.eff_spawns.anc_q),
+            ("eff_spawns.ord_q", model.eff_spawns.ord_q),
+            ("eff_spawns.ord_feat_in", model.eff_spawns.ord_feat_in),
             ("eff_spawns.eff_q", model.eff_spawns.eff_q),
             ("eff_spawns.eff_type_in", model.eff_spawns.eff_type_in),
         ):

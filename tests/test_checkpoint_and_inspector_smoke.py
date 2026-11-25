@@ -29,6 +29,8 @@ def test_strict_checkpoint_loading() -> None:
 
     m_default = Physics(vocab, avocab)
     assert m_default.enc.dh == 128 and m_default.enc.rope_lo == ROPE_SHORTEST == 0.125
+    m_roundtrip = Physics(vocab, avocab)
+    m_roundtrip.load_state_dict(m_default.state_dict(), strict=True)
 
     if os.path.exists(paths.DEFAULT_L0_CKPT):
         ck_l0 = torch.load(paths.DEFAULT_L0_CKPT, map_location="cpu", weights_only=False)

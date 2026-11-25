@@ -18,7 +18,6 @@ from .heads import (
     EFF_MARGIN,
     MARGIN,
     MAX_BIRTHS,
-    MAX_EFF_AGE,
     MAX_EFF_DOTS,
     MAX_EFF_SPAWNS,
     N_EFF_SPAWN_TYPES,
@@ -30,7 +29,7 @@ from .trunk import GRID
 
 POS_SCALE = 0.29  # a fast unit's per-loop move, map units
 POS_BOOST = 4.0
-DISCOUNT = 0.05  # critters' whole loss and larvae's position
+DISCOUNT = 0.05  # critters' whole loss
 
 
 class PhysicsLossesMixin:
@@ -204,7 +203,7 @@ class PhysicsLossesMixin:
     ):
         whole = torch.where(crit, DISCOUNT, 1.0).float()
         wt = whole[:, None]
-        pos_w = torch.where(larva, whole * DISCOUNT, whole)
+        pos_w = torch.where(larva, 0.0, whole)
         pw_sum = pos_w.sum().clamp(min=1e-6)
 
         disp_fp = n_fp[:, I["display"]].long().clamp(0, 3)
@@ -451,7 +450,7 @@ class PhysicsLossesMixin:
         own = b["owner"][bi, ri]
         rt = b["rtype"][bi, ft, ri]
         crit = (own == NEUTRAL) & torch.isin(rt, self.critter)
-        larva = rt == self.larva
+        larva = (rt == self.larva) | (b["rtype"][bi, fp, ri] == self.larva)
         x_sc = p[bi, ui, ri]
         x_ft, x_fp = b["x"][bi, ft, ri], b["x"][bi, fp, ri]
         y_ft, y_fp = b["y"][bi, ft, ri], b["y"][bi, fp, ri]
@@ -807,7 +806,114 @@ class PhysicsLossesMixin:
             )
         return queues, abilities, pointers
 
-    def birth_losses(self, out, act, b, f_src, f_tgt):
+    def _extract_src_orders(self, b, rows, anc_txy, rmask, f_src):
+        """Pack active & queued unit orders strictly at anchor frames `f_src` into
+        `[B, M_pred, O_max, ...]` with exact normalized target coordinates `ord_txy`."""
+        B, F_, R = b["mask"].shape
+        M_pred, _, d = rows.shape[1], rows.shape[2], rows.shape[3]
+        dev = rows.device
+        if R == 0 or M_pred == 0 or "ord_at" not in b or len(b["ord_at"]) == 0:
+            return (
+                rows.new_zeros((B, M_pred, 0, d)),
+                torch.zeros((B, M_pred, 0), dtype=torch.long, device=dev),
+                torch.zeros((B, M_pred, 0), dtype=torch.long, device=dev),
+                torch.zeros((B, M_pred, 0, 4), dtype=torch.float32, device=dev),
+                torch.zeros((B, M_pred, 0), dtype=torch.bool, device=dev),
+                torch.zeros((B, M_pred, 0, 2), dtype=torch.float32, device=dev),
+            )
+
+        f2m = torch.full((F_,), -1, dtype=torch.long, device=dev)
+        f2m[f_src.to(dev)] = torch.arange(M_pred, device=dev)
+
+        at = b["ord_at"].to(dev)
+        in_q = (
+            b["ord_in_q"].to(dev).bool()
+            if "ord_in_q" in b
+            else (b["ord_slot"].to(dev) < QUEUE)
+        )
+        ri = at % R
+        bf = at // R
+        fi = bf % F_
+        bi = bf // F_
+        ok_idx = (
+            in_q
+            & (bi >= 0)
+            & (bi < B)
+            & (fi >= 0)
+            & (fi < F_)
+            & (ri >= 0)
+            & (ri < R)
+        )
+        sel = torch.nonzero(ok_idx, as_tuple=True)[0]
+        if len(sel) > 0:
+            bi_s, fi_s, ri_s = bi[sel], fi[sel], ri[sel]
+            mi_s = f2m[fi_s]
+            ok_m = mi_s >= 0
+            if ok_m.any():
+                sel = sel[ok_m]
+                bi_s, mi_s, ri_s = bi_s[ok_m], mi_s[ok_m], ri_s[ok_m]
+                ok_r = rmask[bi_s, mi_s, ri_s]
+                sel = sel[ok_r]
+                bi_s, mi_s, ri_s = bi_s[ok_r], mi_s[ok_r], ri_s[ok_r]
+            else:
+                sel = sel[:0]
+
+        if len(sel) == 0:
+            return (
+                rows.new_zeros((B, M_pred, 0, d)),
+                torch.zeros((B, M_pred, 0), dtype=torch.long, device=dev),
+                torch.zeros((B, M_pred, 0), dtype=torch.long, device=dev),
+                torch.zeros((B, M_pred, 0, 4), dtype=torch.float32, device=dev),
+                torch.zeros((B, M_pred, 0), dtype=torch.bool, device=dev),
+                torch.zeros((B, M_pred, 0, 2), dtype=torch.float32, device=dev),
+            )
+
+        bm = bi_s * M_pred + mi_s
+        order = torch.argsort(bm, stable=True)
+        sel = sel[order]
+        bm = bm[order]
+        bi_s, mi_s, ri_s = bi_s[order], mi_s[order], ri_s[order]
+
+        BM = B * M_pred
+        counts = torch.bincount(bm, minlength=BM)
+        O_max = int(counts.max().item())
+        cum = counts.cumsum(0) - counts
+        oi = torch.arange(len(bm), device=dev) - cum[bm]
+
+        abil_v = b["ord_abil"].to(dev)[sel].long()
+        slot_v = b["ord_slot"].to(dev)[sel].long()
+        feat_v = b["ord_feat"].to(dev)[sel].float()
+        trow_v = b["ord_trow"].to(dev)[sel].long()
+
+        trow_c = trow_v.clamp(0, R - 1)
+        has_utgt = (trow_v >= 0) & (trow_v < R) & rmask[bi_s, mi_s, trow_c]
+        pt_txy = anc_txy[bi_s, mi_s, ri_s].float() + feat_v[:, :2]
+        ut_txy = anc_txy[bi_s, mi_s, trow_c].float()
+        txy_v = torch.where(has_utgt[:, None], ut_txy, pt_txy)
+
+        ord_rows = rows.new_zeros((BM, O_max, d))
+        ord_rows[bm, oi] = rows[bi_s, mi_s, ri_s]
+        ord_abil = torch.zeros((BM, O_max), dtype=torch.long, device=dev)
+        ord_abil[bm, oi] = abil_v
+        ord_slot = torch.zeros((BM, O_max), dtype=torch.long, device=dev)
+        ord_slot[bm, oi] = slot_v
+        ord_feat = torch.zeros((BM, O_max, 4), dtype=torch.float32, device=dev)
+        ord_feat[bm, oi] = feat_v
+        omask = torch.zeros((BM, O_max), dtype=torch.bool, device=dev)
+        omask[bm, oi] = True
+        ord_txy = torch.zeros((BM, O_max, 2), dtype=torch.float32, device=dev)
+        ord_txy[bm, oi] = txy_v
+
+        return (
+            ord_rows.view(B, M_pred, O_max, d),
+            ord_abil.view(B, M_pred, O_max),
+            ord_slot.view(B, M_pred, O_max),
+            ord_feat.view(B, M_pred, O_max, 4),
+            omask.view(B, M_pred, O_max),
+            ord_txy.view(B, M_pred, O_max, 2),
+        )
+
+    def birth_losses(self, out, act, b, f_src, f_tgt, src_orders=None):
         B, F_, R = b["mask"].shape
         M_pred = out["ent"].shape[1]
         k = max(1, self.enc.tubelet)
@@ -816,9 +922,9 @@ class PhysicsLossesMixin:
             z = out["ent"].sum() * 0
             return z, dict(birth_count=z, birth_cnt_f1=z, birth_real=z, birth_fields=z)
         af_idx = f_src[:, None] + torch.arange(k, device=dev)[None, :]
-        n_b = b["birth_count"][:, af_idx].sum(-1)  # [B, M_pred]: births in (f_src, f_tgt]
         glob, rows, cells = out["glob"], out["ent"], out["cells"]
         rmask = b["mask"][:, f_src]
+        half_bm = b["half"][:, None].expand(B, M_pred, 2).float()
         anc_xy = torch.stack([b["x"][:, f_src], b["y"][:, f_src]], -1).float()
         anc_txy_all = (
             (anc_xy - b["center"][:, None, None].float())
@@ -834,42 +940,75 @@ class PhysicsLossesMixin:
             b["act_xy"][:, af_idx].float().flatten(2, 3)
             / b["half"][:, None, None].float()
         ) * aplaced_win[..., None].float()
+        ord_rows, ord_abil, ord_slot, ord_feat, omask, ord_txy = (
+            src_orders
+            if src_orders is not None
+            else self._extract_src_orders(b, rows, anc_txy_all, rmask, f_src)
+        )
 
-        nb_np = n_b.cpu().numpy()
-        fb_np, ff_np = np.nonzero(nb_np >= 0)
-        f0_val = int(f_src[0].item())
-        flast_val = int(f_tgt[-1].item())
+        # Exclude Larva (rtype == self.larva) births: Hatchery's 240-loop natural timer
+        # exceeds standalone L0's 224-loop horizon and is deferred to hierarchical z.
+        nb_np = np.zeros((B, M_pred), dtype=np.int64)
         has_unpar_np = np.zeros((B, M_pred), dtype=bool)
-        if int(nb_np.max()) > 0 and len(b["birth_b"]):
-            bb_np = b["birth_b"].cpu().numpy()
-            bf_np = b["birth_f"].cpu().numpy()
-            br_np = b["birth_r"].cpu().numpy()
-            bp_np = b["birth_p"].cpu().numpy()
-            birth_map = {}
-            for bi_v, fi_v, ri_v, pi_v in zip(bb_np, bf_np, br_np, bp_np):
-                fi_int = int(fi_v)
-                if f0_val < fi_int <= flast_val:
-                    b_int = int(bi_v)
-                    j_step = (fi_int - 1 - f0_val) // k
-                    p_int = int(pi_v)
-                    birth_map.setdefault((b_int, j_step), []).append(
-                        (int(ri_v), p_int, fi_int)
-                    )
-                    if p_int < 0:
-                        has_unpar_np[b_int, j_step] = True
-        else:
-            birth_map = {}
+        birth_map = {}
+        if R > 0 and len(b["birth_b"]):
+            bb_t = b["birth_b"].to(dev)
+            bf_t = b["birth_f"].to(dev)
+            br_t = b["birth_r"].to(dev)
+            bp_t = b["birth_p"].to(dev)
+            in_win = (
+                (bb_t >= 0)
+                & (bb_t < B)
+                & (bf_t > f_src[0])
+                & (bf_t <= f_tgt[-1])
+                & (br_t >= 0)
+                & (br_t < R)
+            )
+            if in_win.any():
+                bb_w, bf_w, br_w, bp_w = (
+                    bb_t[in_win],
+                    bf_t[in_win],
+                    br_t[in_win],
+                    bp_t[in_win],
+                )
+                not_larva = b["rtype"][bb_w, bf_w, br_w] != self.larva
+                if not_larva.any():
+                    f0_val = int(f_src[0].item())
+                    bb_np = bb_w[not_larva].cpu().numpy()
+                    bf_np = bf_w[not_larva].cpu().numpy()
+                    br_np = br_w[not_larva].cpu().numpy()
+                    bp_np = bp_w[not_larva].cpu().numpy()
+                    for bi_v, fi_v, ri_v, pi_v in zip(bb_np, bf_np, br_np, bp_np):
+                        b_int, fi_int = int(bi_v), int(fi_v)
+                        j_step = (fi_int - 1 - f0_val) // k
+                        if 0 <= j_step < M_pred:
+                            p_int = int(pi_v)
+                            birth_map.setdefault((b_int, j_step), []).append(
+                                (int(ri_v), p_int, fi_int)
+                            )
+                            nb_np[b_int, j_step] += 1
+                            if p_int < 0:
+                                has_unpar_np[b_int, j_step] = True
 
+        n_b = torch.from_numpy(nb_np).to(dev)
+        fb_np, ff_np = np.nonzero(nb_np >= 0)
         has_unpar_bm = torch.from_numpy(has_unpar_np).to(dev)
         cnt_logits = self.births.predict_count(
             glob,
             rows,
             rmask,
+            half_bm,
             acts=act_win,
             amask=amask_win,
             anc_txy=anc_txy_all,
             aplaced=aplaced_win,
             act_txy=act_txy_win,
+            ord_rows=ord_rows,
+            ord_abil=ord_abil,
+            ord_slot=ord_slot,
+            ord_feat=ord_feat,
+            omask=omask,
+            ord_txy=ord_txy,
         ).float()
         cnt_tgt = n_b.clamp(max=MAX_BIRTHS - 1)
         b_tube_w = torch.where(
@@ -910,18 +1049,25 @@ class PhysicsLossesMixin:
         for c, idx in groups.items():
             idx_t = torch.tensor(idx, device=dev)
             sb, sf = fb[idx_t], ff[idx_t]
-            x, real, pos, parent, owner_logits, init_stat = self.births(
+            x, real, pos, pos_0, parent, owner_logits, init_stat = self.births(
                 glob[sb, sf],
                 rows[sb, sf],
                 rmask[sb, sf],
                 cells[sb, sf],
                 anc_txy_all[sb, sf],
                 cell_txy_all[sb],
+                b["half"][sb].float(),
                 act_win[sb, sf],
                 amask_win[sb, sf],
                 aplaced_win[sb, sf],
                 act_txy_win[sb, sf],
                 c + MARGIN,
+                ord_rows=ord_rows[sb, sf],
+                ord_abil=ord_abil[sb, sf],
+                ord_slot=ord_slot[sb, sf],
+                ord_feat=ord_feat[sb, sf],
+                omask=omask[sb, sf],
+                ord_txy=ord_txy[sb, sf],
                 need_fields=bool(c),
                 grad_ckpt=self.enc.grad_ckpt,
             )
@@ -1015,17 +1161,11 @@ class PhysicsLossesMixin:
                     target[orig_i, qi_t] = 1.0
                     rr_m = rr_t[fi_t, ti_t]
                     vf_obs_m = vf_obs[fi_t, ti_t]
-                    w = torch.where(
-                        b["rtype"][vb[fi_t], vf_obs_m, rr_m] == self.larva,
-                        DISCOUNT,
-                        1.0,
-                    )  # a larva's position takes the discount, its birth doesn't
-                    lpos_p = (
-                        F.smooth_l1_loss(
-                            pos[orig_i, qi_t].float(), txy[fi_t, ti_t], reduction="none"
-                        ).sum(-1)
-                        * w
-                    )
+                    lpos_p = F.smooth_l1_loss(
+                        pos[orig_i, qi_t].float(), txy[fi_t, ti_t], reduction="none"
+                    ).sum(-1) + 0.25 * F.smooth_l1_loss(
+                        pos_0[orig_i, qi_t].float(), txy[fi_t, ti_t], reduction="none"
+                    ).sum(-1)
                     ce_type_p = F.cross_entropy(
                         head_type[orig_i, qi_t].float(),
                         tt[fi_t, ti_t],
@@ -1088,7 +1228,12 @@ class PhysicsLossesMixin:
             ).sum()
         logs["birth_real"] = total_real / max(1, len(fb_np)) / (1 + MARGIN)
         logs["birth_fields"] = (
-            total_fields / max(1, frames) if frames else out["ent"].sum() * 0
+            total_fields / max(1, frames)
+            if frames
+            else (
+                out["ent"].sum() + sum(p_.sum() for p_ in self.births.parameters())
+            )
+            * 0.0
         )
         return logs["birth_count"] + logs["birth_real"] + logs["birth_fields"], logs
 
@@ -1147,11 +1292,12 @@ class PhysicsLossesMixin:
                     rec[7] = ag
         return list(merged.values())
 
-    def effect_losses(self, out, act, b, f_src, f_tgt):
+    def effect_losses(self, out, act, b, f_src, f_tgt, src_orders=None):
         """Discrete AoE effect transitions across (f_src, f_tgt]:
         1) EffPersistHead on active f_src effect tokens (persistence/expiry + moving dxy).
         2) EffSpawnHead on newly spawned AoE circles & rays (0 <= age_tgt < k), attending
-           over active f_src precursor effects alongside rows, cells, globals & actions."""
+           over active f_src precursor effects alongside rows, cells, globals, actions,
+           and f_src order-queue targets (`ord_txy`)."""
         B, F_, R = b["mask"].shape
         M_pred = out["ent"].shape[1]
         k = max(1, self.enc.tubelet)
@@ -1336,6 +1482,7 @@ class PhysicsLossesMixin:
         af_idx = f_src[:, None] + torch.arange(k, device=dev)[None, :]
         glob, rows, cells = out["glob"], out["ent"], out["cells"]
         rmask = b["mask"][:, f_src]
+        half_bm = b["half"][:, None].expand(B, M_pred, 2).float()
         anc_xy = torch.stack([b["x"][:, f_src], b["y"][:, f_src]], -1).float()
         anc_txy_all = (
             (anc_xy - b["center"][:, None, None].float())
@@ -1351,6 +1498,11 @@ class PhysicsLossesMixin:
             b["act_xy"][:, af_idx].float().flatten(2, 3)
             / b["half"][:, None, None].float()
         ) * aplaced_win[..., None].float()
+        ord_rows, ord_abil, ord_slot, ord_feat, omask, ord_txy = (
+            src_orders
+            if src_orders is not None
+            else self._extract_src_orders(b, rows, anc_txy_all, rmask, f_src)
+        )
 
         effs_all = out["eff"]
         emask_all = src_slot >= 0
@@ -1379,11 +1531,18 @@ class PhysicsLossesMixin:
             glob,
             rows,
             rmask,
+            half_bm,
             acts=act_win,
             amask=amask_win,
             anc_txy=anc_txy_all,
             aplaced=aplaced_win,
             act_txy=act_txy_win,
+            ord_rows=ord_rows,
+            ord_abil=ord_abil,
+            ord_slot=ord_slot,
+            ord_feat=ord_feat,
+            omask=omask,
+            ord_txy=ord_txy,
             effs=effs_all,
             emask=emask_all,
             eff_txy=eff_txy_all,
@@ -1428,12 +1587,12 @@ class PhysicsLossesMixin:
                 _,
                 real,
                 start_pos,
+                pos_0,
                 ray_dxy,
                 eff_type_logits,
                 owner_logits,
                 view_logits,
                 ndots_logits,
-                age_logits,
             ) = self.eff_spawns(
                 glob[sb, sf],
                 rows[sb, sf],
@@ -1441,11 +1600,18 @@ class PhysicsLossesMixin:
                 cells[sb, sf],
                 anc_txy_all[sb, sf],
                 cell_txy_all[sb],
+                b["half"][sb].float(),
                 act_win[sb, sf],
                 amask_win[sb, sf],
                 aplaced_win[sb, sf],
                 act_txy_win[sb, sf],
                 c + EFF_MARGIN,
+                ord_rows=ord_rows[sb, sf],
+                ord_abil=ord_abil[sb, sf],
+                ord_slot=ord_slot[sb, sf],
+                ord_feat=ord_feat[sb, sf],
+                omask=omask[sb, sf],
+                ord_txy=ord_txy[sb, sf],
                 effs=effs_all[sb, sf],
                 emask=emask_all[sb, sf],
                 eff_txy=eff_txy_all[sb, sf],
@@ -1457,8 +1623,7 @@ class PhysicsLossesMixin:
             target = torch.zeros_like(real)
             if c:
                 vi_l, m_lens = [], []
-                ty_pad, ow_pad, vw_pad, nd_pad, ag_pad, st_pad, ry_pad = (
-                    [],
+                ty_pad, ow_pad, vw_pad, nd_pad, st_pad, ry_pad = (
                     [],
                     [],
                     [],
@@ -1487,7 +1652,6 @@ class PhysicsLossesMixin:
                     ry_pad.append(
                         [[(e[5] - e[3]) / 10.0, (e[6] - e[4]) / 10.0] for e in padded]
                     )
-                    ag_pad.append([min(max(e[7], 0), MAX_EFF_AGE - 1) for e in padded])
                     vw_pad.append([e[8] for e in padded])
                 if vi_l:
                     vi = torch.tensor(vi_l, device=dev, dtype=torch.long)
@@ -1495,7 +1659,6 @@ class PhysicsLossesMixin:
                     ty_t = torch.tensor(ty_pad, device=dev, dtype=torch.long)
                     ow_t = torch.tensor(ow_pad, device=dev, dtype=torch.long)
                     nd_t = torch.tensor(nd_pad, device=dev, dtype=torch.long)
-                    ag_t = torch.tensor(ag_pad, device=dev, dtype=torch.long)
                     vw_t = torch.tensor(vw_pad, device=dev, dtype=torch.float32)
                     st_txy = (
                         torch.tensor(st_pad, device=dev, dtype=torch.float32)
@@ -1537,15 +1700,17 @@ class PhysicsLossesMixin:
                     nd_m = nd_t[fi_t, ti_t]
                     is_ray = (ty_m == 5) | (ty_m == 12)
                     w_sp = torch.where(is_ray, 0.35, 2.0)
-                    l_start = (
-                        4.0
-                        * F.smooth_l1_loss(
-                            start_pos[orig_i, qi_t].float(),
-                            st_txy[fi_t, ti_t],
-                            beta=0.02,
-                            reduction="none",
-                        ).sum(-1)
-                    )
+                    l_start = 4.0 * F.smooth_l1_loss(
+                        start_pos[orig_i, qi_t].float(),
+                        st_txy[fi_t, ti_t],
+                        beta=0.02,
+                        reduction="none",
+                    ).sum(-1) + F.smooth_l1_loss(
+                        pos_0[orig_i, qi_t].float(),
+                        st_txy[fi_t, ti_t],
+                        beta=0.02,
+                        reduction="none",
+                    ).sum(-1)
                     w_ray = torch.where(nd_m > 0, 1.0, 0.1)
                     l_ray = w_ray * F.smooth_l1_loss(
                         ray_dxy[orig_i, qi_t].float(),
@@ -1569,23 +1734,10 @@ class PhysicsLossesMixin:
                     ce_nd = F.cross_entropy(
                         ndots_logits[orig_i, qi_t].float(), nd_m, reduction="none"
                     )
-                    ce_ag = 0.25 * F.cross_entropy(
-                        age_logits[orig_i, qi_t].float(),
-                        ag_t[fi_t, ti_t],
-                        reduction="none",
-                    )
                     total_fields = (
                         total_fields
                         + (
-                            (
-                                l_start
-                                + l_ray
-                                + ce_ty
-                                + ce_ow
-                                + bce_vw
-                                + ce_nd
-                                + ce_ag
-                            )
+                            (l_start + l_ray + ce_ty + ce_ow + bce_vw + ce_nd)
                             * w_sp
                             * inv_m_t
                         ).sum()
