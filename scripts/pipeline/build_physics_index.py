@@ -1,8 +1,9 @@
 """Builds each game's <base>.index.npz for the physics model's training store
-(worldmodel/physics_data.py): rows' first and last frames, death frames and parents.
-Skips games that already have one and games missing a view.
+(worldmodel/data/game_store.py): rows' first and last frames, death frames and parents,
+and per-frame order and rally counts. Skips games missing a view, and games that already
+have one unless --rebuild.
 
-    python scripts/build_physics_index.py --games data/games_v3 --workers 12
+    python scripts/pipeline/build_physics_index.py --games data/games_v3 --workers 12
 """
 
 import argparse
@@ -25,6 +26,9 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--games", default="data/games_v3")
 ap.add_argument("--replays", default="data/replays")
 ap.add_argument("--workers", type=int, default=12)
+ap.add_argument(
+    "--rebuild", action="store_true", help="also games that already have an index"
+)
 ARGS = ap.parse_args()
 
 if __name__ == "__main__":
@@ -37,7 +41,7 @@ if __name__ == "__main__":
     bases = [
         b
         for b in bases
-        if not os.path.exists(b + ".index.npz")
+        if (ARGS.rebuild or not os.path.exists(b + ".index.npz"))
         and all(os.path.exists(f"{b}.p{s}.units.arrow") for s in physics_data.VIEWS)
     ]
     print(len(bases), "games to index", flush=True)

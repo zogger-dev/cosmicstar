@@ -6,8 +6,9 @@ every frame of every game exactly once, and no window repeats before that. The m
 sees no absolute time, so the stride is invisible to it, and offsets differ by game, so
 no alignment is special.
 
-A window's size is its rows: the units alive in any of its frames, worked out from each
-game's index (first and last frame per row) without reading the game. Windows of similar
+A window's size is its rows (the units alive in any of its frames) plus its peak
+per-frame order and rally tokens, worked out from each game's index (first and last
+frame per row, per-frame counts) without reading the game. Windows of similar
 size share a pass, so a pass pads little: buckets of `width` rows, the thin ends merged
 until each bucket has windows from `min_games` games. A pass holds as many windows as
 fit the token budget at its bucket's largest window, at most `seqs`.
@@ -25,6 +26,7 @@ Spread evenly through an epoch:
 import zlib
 
 import numpy as np
+from scipy.ndimage import maximum_filter1d
 
 from . import statefile
 from .game_store import SOURCES, VIEWS
@@ -33,9 +35,11 @@ THIRDS = 3
 
 
 def game_windows(base, L, eff_mult=0):
-    """For each start frame t0 in [0, F - L): the window's token load (rows, plus
-    eff_mult * peak per-frame effects when eff_mult > 0), and whether it has effects in
-    either view."""
+    """For each start frame t0 in [0, F - L): the window's token load (rows, plus the
+    peak per-frame order and rally tokens of both views, plus eff_mult * peak per-frame
+    effects when eff_mult > 0), and whether it has effects in either view. The trunk
+    builds order and rally tokens at anchor frames only; the peak over every frame
+    bounds that without knowing the tubelet."""
     ix = np.load(f"{base}.index.npz")
     F = int(ix["F"])
     t0 = np.arange(max(1, F - L))
@@ -45,6 +49,12 @@ def game_windows(base, L, eff_mult=0):
         rows += (
             np.searchsorted(first, t0 + L, "left") - np.searchsorted(last, t0, "left")
         ).astype(np.int32)
+    per_f = np.zeros(F, np.int32)
+    for s in VIEWS:
+        per_f += ix[f"nord{s}"] + ix[f"nrally{s}"].astype(np.int32)
+    rows += maximum_filter1d(per_f, size=L, mode="constant", cval=0, origin=-(L // 2))[
+        : len(t0)
+    ]
     eff = np.zeros(len(t0), bool)
     eff_per_f = np.zeros(F, np.int32) if eff_mult > 0 else None
     for s in VIEWS:
@@ -66,8 +76,6 @@ def game_windows(base, L, eff_mult=0):
                     eff_per_f[:n_c] += eff_mult * cnt[:n_c]
     if eff_per_f is not None and len(t0):
         if eff_per_f.any():
-            from scipy.ndimage import maximum_filter1d
-
             win_eff = maximum_filter1d(
                 eff_per_f, size=L, mode="constant", cval=0, origin=-(L // 2)
             )[: len(t0)]

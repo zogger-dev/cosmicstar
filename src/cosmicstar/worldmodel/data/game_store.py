@@ -113,19 +113,28 @@ def base_paths(root, split_ids=None):
 def build_index(base, replay_path=None):
     """One game's <base>.index.npz: for each view, row ids with first frame, last frame,
     death frame (-1: never) and parent id (-1: none), and frames of the game. Parents
-    come from the replay's creator tags, so own-view ids only.
+    come from the replay's creator tags, so own-view ids only. Per frame, the view's
+    own orders (every queue item) and rally points (nord<view>, nrally<view>), so a
+    window's token load counts the order and rally tokens without reading the game.
     """
     out = {}
     for s in VIEWS:
         r, fr = arrow_state.open_view(f"{base}.p{s}")
+        F = sum(fr.get_batch(i).num_rows for i in range(fr.num_record_batches))
         first, last = {}, {}
+        nord, nrally = np.zeros(F, np.int64), np.zeros(F, np.int64)
         for i in range(r.num_record_batches):
-            b = r.get_batch(i)
-            ids, frame = b.column("u_id").to_numpy(zero_copy_only=False), b.column(
-                "frame"
-            ).to_numpy(zero_copy_only=False)
-            own = _own_mask(b.column("u_owner").to_numpy(zero_copy_only=False), s)
+            u, l, frame = arrow_state.read_units(r, i)
+            ids = u["u_id"]
+            own = _own_mask(u["u_owner"], s)
             io, fo = ids[own], frame[own]
+            # the rows a window reads (Game._read): own snapshots are not units
+            tok = own & (u["u_display"] != SNAPSHOT)
+            for n, col in ((nord, "ord_abil"), (nrally, "rally_x")):
+                per_row = np.diff(np.asarray(l[col].offsets))
+                n += np.bincount(frame[tok], per_row[tok], minlength=F)[:F].astype(
+                    np.int64
+                )
             uq, idx = np.unique(io, return_index=True)
             for k, j in zip(uq.tolist(), fo[idx].tolist()):
                 first.setdefault(k, j)
@@ -151,9 +160,10 @@ def build_index(base, replay_path=None):
             death,
             parent,
         )
-        out["F"] = np.int32(
-            sum(fr.get_batch(i).num_rows for i in range(fr.num_record_batches))
+        out[f"nord{s}"], out[f"nrally{s}"] = nord.astype(np.int16), nrally.astype(
+            np.int16
         )
+        out["F"] = np.int32(F)
     out.update(_neutral_index(base))
     tmp = f"{base}.index.tmp.npz"
     np.savez(tmp, **out)
