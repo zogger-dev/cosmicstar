@@ -29,7 +29,7 @@ from ..data.action_tokens import (
     N_REMOVE,
     N_SUBGROUPS,
 )
-from ..data.game_store import C_LIVE, I, N_CARGO, ORD_SLOTS
+from ..data.game_store import C_LIVE, I, N_CARGO, ORD_SLOTS, UNK, UNKNOWN
 from ..nn.layers import mlp
 
 PLY_IN_IDX = (0, 1, 10, 11, 12)  # player token inputs: minerals, vespene, cam_x, cam_y, cam_ok
@@ -43,9 +43,20 @@ N_FLAGS = 16  # flags, flags2 bits
 # one-hots, selected in control group bit 10
 STATE_FLAG_BITS = (3, 5, 8, 9, 10)
 # numbers per row, see unit_state: 12 scalars, display 1..4, cloak 0..4, inside 1 and
-# 2, not alive, flags, control groups, cargo slot 1..N_CARGO, owner, perspective, place
+# 2, not alive, flags, unknown (game_store.UNKNOWN), control groups, cargo slot
+# 1..N_CARGO, owner, perspective, place
 C_STATE = (
-    12 + 4 + 5 + 3 + len(STATE_FLAG_BITS) + C_GROUPS + N_CARGO + 2 + 2 + 4 * MAP_WAVES
+    12
+    + 4
+    + 5
+    + 3
+    + len(STATE_FLAG_BITS)
+    + len(UNKNOWN)
+    + C_GROUPS
+    + N_CARGO
+    + 2
+    + 2
+    + 4 * MAP_WAVES
 )
 STENCIL = 5  # 5 x 5 local 1-cell terrain/pathing/creep/visibility patch per unit
 C_TERRAIN = 2 + (2 + C_LIVE) * STENCIL * STENCIL
@@ -107,6 +118,9 @@ def unit_state(b):
     one += [b["inside"] == 1, b["inside"] == 2, ~b["alive"]]
     bits = g("flags").long() | (g("flags2").long() << 8)
     one += [(bits >> i) & 1 for i in STATE_FLAG_BITS]
+    # a null per value the engine doesn't report inside a transport or gas building:
+    # the loader zeroes the value, so this bit's weights are its learned embedding
+    one += list(b["unk"].unbind(-1))
     # a passenger's place in its transport's list, which is load order
     slot = b["cargo_slot"][..., None] == torch.arange(1, N_CARGO + 1, device=n.device)
     who = torch.cat(
@@ -235,8 +249,10 @@ def sum_items(items, at, n):
 class GatedPool(nn.Module):
     """[N, heads * dk] a set per token, pooled with a query from the token: each item
     weighted by its own sigmoid gate, so an absent item adds exactly nothing, the count
-    stays in the sum and an empty set gives the learned 'none' vector, not NaN. Computed
-    per real (token, item) pair, sized by the item count."""
+    stays in the sum and an empty set gives the learned 'none' vector, not NaN. A set
+    the engine doesn't report (unknown) gives a learned 'unknown' vector instead: none
+    and unknown are different statements. Computed per real (token, item) pair, sized
+    by the item count."""
 
     def __init__(self, d, ref_d, heads, dk):
         super().__init__()
@@ -249,10 +265,12 @@ class GatedPool(nn.Module):
         self.gate_bias = nn.Parameter(torch.full((heads,), 3.0))
         self.none = nn.Parameter(torch.zeros(heads * dk))
         nn.init.normal_(self.none, std=0.02)
+        self.unknown = nn.Parameter(torch.zeros(heads * dk))
+        nn.init.normal_(self.unknown, std=0.02)
 
-    def forward(self, h, at, e):
-        """h [N, d] tokens, at [k] each item's token, e [k, ref_d] the items' rows ->
-        (pooled [N, heads * dk], item count [N])."""
+    def forward(self, h, at, e, unknown=None):
+        """h [N, d] tokens, at [k] each item's token, e [k, ref_d] the items' rows,
+        unknown [N] bool or None -> (pooled [N, heads * dk], item count [N])."""
         N, H, dk = h.shape[0], self.heads, self.dk
         q = self.q(self.norm(h)).view(N, H, dk)[at]
         k, v = self.k(e).view(-1, H, dk), self.v(e).view(-1, H, dk)
@@ -261,7 +279,11 @@ class GatedPool(nn.Module):
         )
         pooled = sum_items((gate[..., None] * v.to(q.dtype)).flatten(1), at, N)
         cnt = sum_items(torch.ones_like(at, dtype=torch.float32), at, N)
-        return pooled + self.none.to(pooled.dtype) * (cnt == 0)[:, None], cnt
+        pooled = pooled + self.none.to(pooled.dtype) * (cnt == 0)[:, None]
+        if unknown is not None:
+            u = unknown[:, None]
+            pooled = torch.where(u, self.unknown.to(pooled.dtype), pooled)
+        return pooled, cnt
 
 
 class UnitEncoder(nn.Module):
@@ -297,8 +319,13 @@ class UnitEncoder(nn.Module):
         abil = self.refs.abil
         auto = sum_items(self.autocast(abil(b["auto_abil"])), b["auto_at"], N)
         h = self._dense(b, auto.view(B, F_, R, -1)).reshape(N, -1)
-        avail, n_avail = self.avail(h, b["ab_at"], abil(b["ab_id"]))
-        buffs, n_buffs = self.buffs(h, b["buff_at"], self.refs.buff(b["buff_id"]))
+        unk = b["unk"].reshape(N, -1).bool()
+        avail, n_avail = self.avail(
+            h, b["ab_at"], abil(b["ab_id"]), unk[:, UNK["abilities"]]
+        )
+        buffs, n_buffs = self.buffs(
+            h, b["buff_at"], self.refs.buff(b["buff_id"]), unk[:, UNK["buffs"]]
+        )
         tok = self.stage2(
             torch.cat(
                 [

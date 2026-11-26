@@ -394,9 +394,47 @@ Order slots seen go only to 3. Default run config, compiled: no OOM, 1.7–2.1 s
 windows a pass vs 5.86. Causality test clean at tubelet 4 and 1; ZvZ/PvP/TvT gradient audit
 finite.
 
-Known gaps: passengers inside a transport for the whole window have no row and so no token
-(about half of passenger entries in one sample); add-ons under construction have no add-on
-link; no test perturbs an upgrade token at an anchor (the test game has none).
+Known gaps: add-ons under construction have no add-on link; no test perturbs an upgrade
+token at an anchor (the test game has none). Passengers: fixed 2026-11-26, see "Units inside".
+
+## Units inside (2026-11-26)
+
+A unit inside a transport is not in the observation's unit list (0 of 937,485
+passenger-frames in 80 views); it exists only in its transport's list, as the engine's
+`PassengerUnit`: tag, type, health, shield, energy and their maxima. The extractor kept only
+id, type and HP, and the index counted only frames on the map, so a unit inside for a whole
+window had no row (about half the passenger entries in one sample).
+
+- **Rows.** `build_index` counts a passenger's frames in the list as its own, and records each
+  stint inside (`pst_*`) with the unit's last frame on the map before it.
+- **Every value of the token, by source:**
+
+  | Source | Values |
+  |---|---|
+  | live, passenger list | type, HP, shield, energy, max HP and shield (layout 4) |
+  | live, the transport | x, y, z, terrain patch, `inside` 1, parent edge, cargo slot |
+  | live, the replay | owner, perspective, control groups, autocast |
+  | live, abilities query by passenger tag (layout 4) | available abilities |
+  | copied from the last frame on the map | facing, build, contents, cloak, display, flags, cargo used, upgrade levels |
+  | null | weapon cooldown, buffs and their timers, on-screen flag, engaged target |
+  | empty | orders, rallies, add-on |
+
+- **Null** (`game_store.UNKNOWN`): the value is 0 and a bit per kind is set, in the state
+  vector, so the bit's weights are the learned null embedding. The buff and ability pools get
+  a learned `unknown` vector, separate from `none` (an empty set). A null value is no loss
+  target at either end of a pair (REG channels, the on-screen flag bit, the buff set, the
+  engaged bit and pointer, the ability set). Workers inside a gas building get the same nulls.
+  Views extracted before layout 4 also null shield and energy (`vitals`) and abilities.
+- **The abilities query** answers for passengers, in a query of its own so a refusal can't
+  empty the units on the map: 20,320 of 20,320 lookups in 3 games of 5.0.14 answered with
+  the right type, live (Stim appears at its research's loop inside a Bunker or Medivac; Attack
+  in a Bunker, not in a Medivac; a Cyclone's Lock On returns when loading breaks the lock).
+  Not caught: an ability on cooldown while inside (none in 120 games).
+- **Not in the API at all:** a Widow Mine's reload, on the map or inside: its attack (2099) is
+  listed whenever it is burrowed, no buff shows and `weapon_cooldown` is 0. The model has to
+  infer it from the mine firing.
+- **Autocast toggles** reach only the selected units whose available abilities list the
+  ability at the toggle's loop (a unit not on the map then keeps it).
 
 ## Checks before building
 
@@ -432,6 +470,11 @@ link; no test perturbs an upgrade token at an anchor (the test game has none).
   may need their own treatment; out of scope while training is 1v1.
 - **Effect, player and global tokens:** not reviewed yet.
 - **Sizes:** reference table size, heads, `d_k`, MLP widths.
+- **Re-extraction for layout 4** (passenger fields, passenger abilities, `energy_max`): the
+  extractor is changed, the corpus is not re-extracted yet.
+- **Recalling the selected control group:** whether it resets the active subgroup (the
+  tracker assumes it does; replays don't log it).
+- **Widow Mine reload:** hidden in the API (see "Units inside").
 
 ## Deferred
 

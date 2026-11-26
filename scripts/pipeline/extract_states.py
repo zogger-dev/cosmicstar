@@ -20,7 +20,14 @@ with statefile.load) per replay in --out:
                              progress. Entries in progress come first (2 with a reactor), the
                              rest are queued (progress 0). Some morphs (orbital, lair, hive)
                              report progress 0 throughout.
-    b_id / pass_*            buffs, passengers
+    b_id / pass_*            buffs, passengers. A passenger is not in the observation's unit list
+                             (0 of 937k passenger-frames, 2026-11-26); the transport's list gives
+                             everything the engine sends for it: id, type, hp, shield, energy and
+                             their maxima (pass_*, layout 4; hp only before). Its weapon cooldown,
+                             buffs and orders are not reported
+    pab_id, pab_point        layout 4: each passenger's available abilities, from a query of their
+                             own (meta["passenger_abilities_queried"]), concatenated in passenger
+                             order; passenger k owns the next pass_ab_n[k] entries
     grp_*                    every player's control groups 0-9 and active selection (10) per
                              frame, from the replay's selection events (worldmodel/
                              selection_tracker.py): grp_player[P] the slots; group g of player
@@ -94,15 +101,15 @@ left on the table for the model to need later:
     u_buff_remain, u_buff_max
                              the engine's buff timer (loops remaining and total, for the one
                              buff it chooses to show; 0 without)
-    u_ideal_harvesters, u_cargo_max, u_detect_range, u_radar_range
+    u_ideal_harvesters, u_cargo_max, u_detect_range, u_radar_range, u_energy_max (layout 4)
     rally_x, rally_y, rally_target
                              rally points, ragged per unit row (u_rally_start): point (NaN if
                              none) and target unit id (-1 if none); a town hall has two (units,
                              workers). Player views only: like power sources, the observer view
                              gets none (private details, as with production and cargo)
     ab_id, ab_point          the abilities the unit can use right now (u_ab_start; costs ignored):
-                             the API's only cooldown signal, a used Blink / Stim / bile is absent
-                             until its cooldown ends. One query per frame for the observed
+                             the API's only cooldown signal, a used Blink is absent until its
+                             cooldown ends (a Widow Mine's reload and Lock On do not show). One query per frame for the observed
                              player's visible units (meta["abilities_queried"]; the observer
                              view gets no answer for anyone and skips it)
     pc_*[F]                  the observed player's player_common per frame: minerals, vespene,
@@ -237,12 +244,15 @@ U_DTYPES = dict(  # one row per (frame, unit)
     cargo_max=np.int16,
     detect_range=np.float16,
     radar_range=np.float16,
+    # layout 4 (2026-11-26)
+    energy_max=np.float32,
     prod_start=np.int64,
     buff_start=np.int64,
     pass_start=np.int64,
     ord_start=np.int64,
     rally_start=np.int64,
     ab_start=np.int64,
+    pab_start=np.int64,
 )
 # ragged: unit row i owns [<x>_start[i], <x>_start[i+1]) (the last row: to the end)
 R_DTYPES = dict(
@@ -252,6 +262,14 @@ R_DTYPES = dict(
     pass_id=np.int32,
     pass_type=np.int16,
     pass_hp=np.float32,
+    # layout 4: the rest of the engine's PassengerUnit, and per passenger how many of
+    # the transport row's pab_* entries are its abilities
+    pass_hp_max=np.float32,
+    pass_shield=np.float32,
+    pass_shield_max=np.float32,
+    pass_energy=np.float32,
+    pass_energy_max=np.float32,
+    pass_ab_n=np.int16,
     ord_abil=np.int16,
     ord_tx=np.float32,
     ord_ty=np.float32,
@@ -262,6 +280,8 @@ R_DTYPES = dict(
     rally_target=np.int32,
     ab_id=np.int32,
     ab_point=np.bool_,
+    pab_id=np.int32,
+    pab_point=np.bool_,
 )
 E_DTYPES = dict(
     type=np.int16, owner=np.int8, x=np.float32, y=np.float32, radius=np.float16
@@ -306,8 +326,9 @@ F2_ACTIVE, F2_BLIP, F2_ONSCREEN = (
     4,
 )
 # meta["layout"]: 2 = everything the raw API reports (rally, score, player_common,
-# abilities, ...); 3 = and per-frame pathable, buildable
-LAYOUT = 3
+# abilities, ...); 3 = and per-frame pathable, buildable; 4 = and every PassengerUnit
+# field, the passengers' own available abilities (pab_*) and energy_max
+LAYOUT = 4
 
 PLAYER_STATS = {  # tracker PlayerStats field -> output name (food is fixed point /4096)
     "m_scoreValueMineralsCurrent": "minerals",
@@ -595,10 +616,23 @@ class TypedList:
 RAGGED = dict(
     prod=("prod_abil", "prod_progress"),
     buff=("b_id",),
-    **{"pass": ("pass_id", "pass_type", "pass_hp")},
+    **{
+        "pass": (
+            "pass_id",
+            "pass_type",
+            "pass_hp",
+            "pass_hp_max",
+            "pass_shield",
+            "pass_shield_max",
+            "pass_energy",
+            "pass_energy_max",
+            "pass_ab_n",
+        )
+    },
     ord=("ord_abil", "ord_tx", "ord_ty", "ord_target", "ord_progress"),
     rally=("rally_x", "rally_y", "rally_target"),
     ab=("ab_id", "ab_point"),
+    pab=("pab_id", "pab_point"),
 )
 NEUTRAL = 16  # the API's owner of minerals, gas, rocks and critters
 ARROW_FRAMES = (
@@ -815,6 +849,7 @@ def extract(
     ab_failed = [
         0
     ]  # available-abilities queries refused (switched off after the first)
+    pab_failed = [0]  # the same for the passengers' query
 
     def flush_arrow():
         f0, f1 = flushed[0], len(frame_loop)
@@ -901,6 +936,42 @@ def extract(
             ab_failed[0] = 1
             print(
                 f"available-abilities query refused, ab_* left empty: {str(ex)[:200]}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return {}
+        return {r.unit_tag: r.abilities for r in resp.abilities}
+
+    def passenger_abilities(units):
+        """passenger tag -> the abilities it can use right now, for the passengers of the
+        observed player's transports (the observation lists a passenger only inside its
+        transport). A query of its own, so a refusal leaves the units on the map their
+        answers (tested on 3 games of 5.0.14: every passenger answered, live: Stim appears
+        when its research completes, Attack in a Bunker but not a Medivac)."""
+        if not abilities or pab_failed[0] or perspective == 0:
+            return {}
+        tags = [
+            p.tag
+            for u in units
+            if u.display_type == 1 and u.alliance == 1
+            for p in u.passengers
+        ]
+        if not tags:
+            return {}
+        try:
+            resp = c.query(
+                query_pb2.RequestQuery(
+                    abilities=[
+                        query_pb2.RequestQueryAvailableAbilities(unit_tag=t)
+                        for t in tags
+                    ],
+                    ignore_resource_requirements=True,
+                )
+            )
+        except (protocol.ProtocolError, ValueError) as ex:
+            pab_failed[0] = 1
+            print(
+                f"passenger abilities query refused, pab_* left empty: {str(ex)[:200]}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -1082,6 +1153,7 @@ def extract(
                 raise RuntimeError(f"replay stalled at {loop / LPS:.0f}s")
             raw = o.observation.raw_data
             avail = available_abilities(raw.units)
+            pavail = passenger_abilities(raw.units)
             take_player(o.observation, raw)
             for u in raw.units:
                 # the observer pass is only for the neutrals; the players' views have
@@ -1135,6 +1207,7 @@ def extract(
                 cols["cargo_max"].append(u.cargo_space_max)
                 cols["detect_range"].append(u.detect_range)
                 cols["radar_range"].append(u.radar_range)
+                cols["energy_max"].append(u.energy_max)
                 # Rally points (structures): where produced units go; town halls have
                 # two (units, workers)
                 cols["rally_start"].append(len(rag["rally_x"]))
@@ -1158,10 +1231,21 @@ def extract(
                 cols["buff_start"].append(len(rag["b_id"]))
                 rag["b_id"].extend(u.buff_ids)
                 cols["pass_start"].append(len(rag["pass_id"]))
+                cols["pab_start"].append(len(rag["pab_id"]))
                 for pas in u.passengers:
                     rag["pass_id"].append(uid(pas.tag))
                     rag["pass_type"].append(pas.unit_type)
                     rag["pass_hp"].append(pas.health)
+                    rag["pass_hp_max"].append(pas.health_max)
+                    rag["pass_shield"].append(pas.shield)
+                    rag["pass_shield_max"].append(pas.shield_max)
+                    rag["pass_energy"].append(pas.energy)
+                    rag["pass_energy_max"].append(pas.energy_max)
+                    pab = pavail.get(pas.tag, ())
+                    rag["pass_ab_n"].append(len(pab))
+                    for ab in pab:
+                        rag["pab_id"].append(ab.ability_id)
+                        rag["pab_point"].append(ab.requires_point)
                 # Orders in queue order (production included): what the unit was told to
                 # do.
                 cols["ord_start"].append(len(rag["ord_abil"]))
@@ -1323,6 +1407,9 @@ def extract(
         arrays.update(cam=np.asarray(cam, np.float32).reshape(-1, 2))
     info["abilities_queried"] = (
         bool(abilities) and not ab_failed[0] and perspective != 0
+    )
+    info["passenger_abilities_queried"] = (
+        bool(abilities) and not pab_failed[0] and perspective != 0
     )
     arrays.update(
         up_loop=np.asarray(ups["loop"], np.int32),

@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from scipy.optimize import linear_sum_assignment
 
 from ..core.constants import N_BUFF_IDS, N_RAW_ABILITY_IDS, PC_KEYS
-from ..data.game_store import C_DYNAMIC, NEUTRAL, PATCH, QUEUE, TOP
+from ..data.game_store import C_DYNAMIC, NEUTRAL, PATCH, QUEUE, TOP, UNK
 from .encoders import I, N_FLAGS, PLY_PROBE_IDX
 from .heads import (
     ACTIVE_FLAG_BITS,
@@ -28,6 +28,16 @@ from .heads import (
 from .trunk import GRID
 
 POS_SCALE = 0.29  # a fast unit's per-loop move, map units
+# REG channels the engine doesn't report inside (game_store.UNKNOWN): not a target
+# while either end of the pair is unknown
+REG_UNK = {
+    "weapon_cooldown": "weapon_cooldown",
+    "buff_remain": "buffs",
+    "buff_max": "buffs",
+    "shield": "vitals",
+    "energy": "vitals",
+}
+ON_SCREEN_BIT = 10  # flags2 is_on_screen, packed as flags | flags2 << 8
 POS_BOOST = 4.0
 DISCOUNT = 0.05  # critters' whole loss
 
@@ -200,8 +210,13 @@ class PhysicsLossesMixin:
         rf_ft,
         rf_fp,
         pos_scale,
+        unk=None,
     ):
+        """unk [N, len(UNKNOWN)] bool: a value unknown at either end of the pair, which
+        then is no target."""
         whole = torch.where(crit, DISCOUNT, 1.0).float()
+        if unk is None:
+            unk = torch.zeros(len(crit), len(UNK), dtype=torch.bool, device=crit.device)
         wt = whole[:, None]
         pos_w = torch.where(larva, 0.0, whole)
         pw_sum = pos_w.sum().clamp(min=1e-6)
@@ -257,6 +272,18 @@ class PhysicsLossesMixin:
         reg_t[:, j] = torch.remainder(reg_t[:, j] + math.pi, 2 * math.pi) - math.pi
         is_snap = (disp_fp == 2) | (disp_ft == 2)
         reg_valid = (~(is_snap[:, None] & self.reg_need_vis[None, :])).float()
+        reg_unk = torch.stack(
+            [
+                (
+                    unk[:, UNK[REG_UNK[k_]]]
+                    if k_ in REG_UNK
+                    else torch.zeros_like(unk[:, 0])
+                )
+                for k_, _ in REG
+            ],
+            -1,
+        )
+        reg_valid = reg_valid * (~reg_unk).float()
         chg_r = (reg_t.abs() > 0.005) & (reg_valid > 0.5)
         w_reg = wt * reg_valid * torch.where(chg_r, 1.5, 1.0)
         min_chg_r = (0.002 * (wt * reg_valid).sum(0)).clamp(min=16.0)
@@ -285,13 +312,16 @@ class PhysicsLossesMixin:
 
         act_fb = self.active_flag_bits
         fl_p_a, fl_t_a = flags_fp[:, act_fb], flags_ft[:, act_fb]
-        fl_chg = (fl_t_a - fl_p_a).abs() > 0.5
+        bit_ok = torch.ones_like(flags_ft)
+        bit_ok[:, ON_SCREEN_BIT] = (~unk[:, UNK["on_screen"]]).float()
+        bit_ok = bit_ok[:, act_fb]
+        fl_chg = ((fl_t_a - fl_p_a).abs() > 0.5) & (bit_ok > 0.5)
         bce_fl = F.binary_cross_entropy_with_logits(
             o["flags"][:, act_fb], fl_t_a, reduction="none"
         )
         l_flags = (
             0.025
-            * (bce_fl * wt * torch.where(fl_chg, 2.0, 1.0)).sum()
+            * (bce_fl * bit_ok * wt * torch.where(fl_chg, 2.0, 1.0)).sum()
             / (wt * fl_chg.float()).sum().clamp(min=16.0)
         )
 
@@ -331,12 +361,13 @@ class PhysicsLossesMixin:
         )
 
         bf_t, bf_p = buffs_ft_u8.float(), buffs_fp_u8.float()
-        bf_chg = (bf_t - bf_p).abs() > 0.5
+        wt_bf = wt * (~unk[:, UNK["buffs"]]).float()[:, None]
+        bf_chg = ((bf_t - bf_p).abs() > 0.5) & (wt_bf > 0)
         bce_bf = F.binary_cross_entropy_with_logits(o["buffs"], bf_t, reduction="none")
         l_buffs = (
             0.025
-            * (bce_bf * wt * torch.where(bf_chg, 2.0, 1.0)).sum()
-            / (wt * bf_chg.float()).sum().clamp(min=16.0)
+            * (bce_bf * wt_bf * torch.where(bf_chg, 2.0, 1.0)).sum()
+            / (wt_bf * bf_chg.float()).sum().clamp(min=16.0)
         )
 
         gr_t, gr_p = grp_ft.float(), grp_fp.float()
@@ -348,14 +379,23 @@ class PhysicsLossesMixin:
             / (wt * gr_chg.float()).sum().clamp(min=16.0)
         )
 
-        bt_chg = (bits_ft - bits_fp).abs() > 0.5
+        # bits: add-on, engaged, rally; engaged is unknown inside
+        wt_bt = wt * torch.stack(
+            [
+                torch.ones_like(whole),
+                (~unk[:, UNK["engaged"]]).float(),
+                torch.ones_like(whole),
+            ],
+            -1,
+        )
+        bt_chg = ((bits_ft - bits_fp).abs() > 0.5) & (wt_bt > 0)
         bce_bt = F.binary_cross_entropy_with_logits(
             o["bits"], bits_ft, reduction="none"
         )
         l_bits = (
             0.02
-            * (bce_bt * wt * torch.where(bt_chg, 2.0, 1.0)).sum()
-            / (wt * bt_chg.float()).sum().clamp(min=8.0)
+            * (bce_bt * wt_bt * torch.where(bt_chg, 2.0, 1.0)).sum()
+            / (wt_bt * bt_chg.float()).sum().clamp(min=8.0)
         )
 
         rm = rf_ft[:, 0] > 0
@@ -461,6 +501,7 @@ class PhysicsLossesMixin:
         grp_ft, grp_fp = b["groups"][bi, ft, ri], b["groups"][bi, fp, ri]
         eng_ft, eng_fp = b["engaged_row"][bi, ft, ri], b["engaged_row"][bi, fp, ri]
         rf_ft, rf_fp = b["rally_first"][bi, ft, ri], b["rally_first"][bi, fp, ri]
+        unk = (b["unk"][bi, ft, ri] > 0) | (b["unk"][bi, fp, ri] > 0)
 
         total_bfr = B * F_ * R
         key_ft = (bi * F_ + ft) * R + ri
@@ -511,6 +552,7 @@ class PhysicsLossesMixin:
             rf_ft,
             rf_fp,
             pos_scale,
+            unk=unk,
         )
         logs = dict(
             pos=l_pos,
@@ -720,11 +762,15 @@ class PhysicsLossesMixin:
             p.device,
         ).float()
         ab_logits = self.head.predict_abilities(x, src_ab=src_ab)
-        ab_chg = (t_ab - src_ab).abs() > 0.5
+        unk_all = b["unk"].reshape(total_bfr, -1) > 0
+        ab_ok = (~(unk_all[at] | unk_all[at_q_anc])[:, UNK["abilities"]]).float()[
+            :, None
+        ]
+        ab_chg = ((t_ab - src_ab).abs() > 0.5) & (ab_ok > 0)
         bce_ab = F.binary_cross_entropy_with_logits(ab_logits, t_ab, reduction="none")
         abilities = (
             0.025
-            * (bce_ab * torch.where(ab_chg, 2.0, 1.0)).sum()
+            * (bce_ab * ab_ok * torch.where(ab_chg, 2.0, 1.0)).sum()
             / ab_chg.float().sum().clamp(min=32.0)
         )
         # pointers: scored over unit rows 0..R-1 plus column R ("no target (-1)"),
@@ -770,6 +816,10 @@ class PhysicsLossesMixin:
         else:
             logits = logits.float()
             valid_ptr = tgt < 0
+        # the engaged pointer (column 0) is unknown inside
+        eng_unk = (unk_all[at2] | unk_all[at_anc])[:, UNK["engaged"]]
+        valid_ptr = valid_ptr.clone()
+        valid_ptr[:, 0] &= ~eng_unk
         tgt_cls = torch.where(tgt >= 0, tgt, R)
         now_cls = torch.where((now >= 0) & (now < R), now, R)
         active_ptr = (now >= 0) | (tgt >= 0)

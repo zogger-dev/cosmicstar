@@ -7,7 +7,10 @@ player's view. A neutral row joins both views: it keeps one row by its type and 
 since a neutral out of sight is a snapshot under another tag; critters go by tag and
 exist only while seen. <game>.index.npz (build_index, once per game) holds what a window
 can't work out on its own: each row's first and last frame, its death frame and its
-parent, and each neutral's contents as last seen, since a snapshot reports none.
+parent, each passenger's stints in a transport, and each neutral's contents as last
+seen, since a snapshot reports none. A unit inside (a transport, a gas building) keeps
+its row: what the engine reports for it is live, what can't change inside is copied from
+its last frame on the map, the rest is null (UNKNOWN, the unk bits).
 Contents change only in a player's view, so before they are first seen they are what
 they are when they are.
 
@@ -16,6 +19,7 @@ A sequence is a grid, frames x rows, with a unit on the same row throughout:
     mask       the row has a token in this frame. False only before birth, or while a unit is out of sight unexplained
     alive      false from the frame after its death: the row keeps its last values, hit points and shields 0
     inside     0 on the map, 1 passenger, 2 in a gas building (bridged as tokenize._gas_gaps does), with parent_row
+    unk        per UNKNOWN kind: the value isn't reported (inside), so it is 0 and no target
 
 Targets are the same columns one frame later. Births are rows whose first frame in the
 whole game is inside the window.
@@ -129,6 +133,11 @@ def build_index(base, replay_path=None):
     come from the replay's creator tags, so own-view ids only. Per frame, the view's
     own orders (every queue item) and rally points (nord<view>, nrally<view>), so a
     window's token load counts the order and rally tokens without reading the game.
+
+    A passenger is not in the observation's unit list, only in its transport's, so its
+    frames there count as its own. Each stint inside (pst_*<view>: id, first and last
+    frame, sorted by id then frame) keeps the unit's last frame on the map before it
+    (-1: none), where a window copies what can't change inside from.
     """
     out = {}
     for s in VIEWS:
@@ -136,11 +145,11 @@ def build_index(base, replay_path=None):
         F = sum(fr.get_batch(i).num_rows for i in range(fr.num_record_batches))
         first, last = {}, {}
         nord, nrally = np.zeros(F, np.int64), np.zeros(F, np.int64)
+        on_id, on_fr, in_id, in_fr = [], [], [], []
         for i in range(r.num_record_batches):
             u, l, frame = arrow_state.read_units(r, i)
             ids = u["u_id"]
             own = _own_mask(u["u_owner"], s)
-            io, fo = ids[own], frame[own]
             # the rows a window reads (Game._read): own snapshots are not units
             tok = own & (u["u_display"] != SNAPSHOT)
             for n, col in ((nord, "ord_abil"), (nrally, "rally_x")):
@@ -148,11 +157,33 @@ def build_index(base, replay_path=None):
                 n += np.bincount(frame[tok], per_row[tok], minlength=F)[:F].astype(
                     np.int64
                 )
+            po = np.asarray(l["pass_id"].offsets)
+            n_pass = np.diff(po)
+            carry = tok & (n_pass > 0)
+            pv = l["pass_id"].values.to_numpy(zero_copy_only=False)
+            p_rows = np.repeat(np.nonzero(carry)[0], n_pass[carry])
+            p_it = (
+                np.concatenate(
+                    [np.arange(po[j], po[j + 1]) for j in np.nonzero(carry)[0]]
+                )
+                - po[0]
+                if carry.any()
+                else np.zeros(0, np.int64)
+            )
+            on_id.append(ids[own])
+            on_fr.append(frame[own])
+            in_id.append(pv[p_it].astype(ids.dtype))
+            in_fr.append(frame[p_rows])
+            io = np.concatenate([ids[own], in_id[-1]])
+            fo = np.concatenate([frame[own], in_fr[-1]])
+            order = np.argsort(fo, kind="stable")
+            io, fo = io[order], fo[order]
             uq, idx = np.unique(io, return_index=True)
             for k, j in zip(uq.tolist(), fo[idx].tolist()):
                 first.setdefault(k, j)
             uq, idx = np.unique(io[::-1], return_index=True)
             last.update(zip(uq.tolist(), fo[::-1][idx].tolist()))
+        out.update(_passenger_stints(s, on_id, on_fr, in_id, in_fr))
         d = statefile.load(f"{base}.p{s}.cst")
         ids = np.array(sorted(first), np.int32)
         pos = {k: i for i, k in enumerate(ids.tolist())}
@@ -182,6 +213,37 @@ def build_index(base, replay_path=None):
     np.savez(tmp, **out)
     os.replace(tmp, f"{base}.index.npz")
     return int(out["F"])
+
+
+def _passenger_stints(s, on_id, on_fr, in_id, in_fr):
+    """pst_id, pst_first, pst_last, pst_src for view s: each run of consecutive frames a
+    unit spends in a transport's list, and its last frame on the map before (-1)."""
+    i_id = np.concatenate(in_id).astype(np.int64) if in_id else np.zeros(0, np.int64)
+    i_fr = np.concatenate(in_fr).astype(np.int64) if in_fr else np.zeros(0, np.int64)
+    o_id = np.concatenate(on_id).astype(np.int64) if on_id else np.zeros(0, np.int64)
+    o_fr = np.concatenate(on_fr).astype(np.int64) if on_fr else np.zeros(0, np.int64)
+    key = (i_id << 32) | i_fr
+    key = np.unique(key)
+    i_id, i_fr = key >> 32, key & 0xFFFFFFFF
+    new = np.ones(len(key), bool)
+    new[1:] = (i_id[1:] != i_id[:-1]) | (i_fr[1:] != i_fr[:-1] + 1)
+    starts = np.nonzero(new)[0]
+    ends = np.append(starts[1:], len(key)).astype(np.int64) - 1
+    if not len(starts):
+        ends = np.zeros(0, np.int64)
+    st_id, st_first, st_last = i_id[starts], i_fr[starts], i_fr[ends]
+    okey = np.sort((o_id << 32) | o_fr)
+    j = np.searchsorted(okey, (st_id << 32) | st_first) - 1
+    src = np.full(len(starts), -1, np.int64)
+    ok = j >= 0
+    ok[ok] = (okey[j[ok]] >> 32) == st_id[ok]
+    src[ok] = okey[j[ok]] & 0xFFFFFFFF
+    return {
+        f"pst_id{s}": st_id.astype(np.int32),
+        f"pst_first{s}": st_first.astype(np.int32),
+        f"pst_last{s}": st_last.astype(np.int32),
+        f"pst_src{s}": src.astype(np.int32),
+    }
 
 
 def _neutral_index(base):
@@ -302,9 +364,29 @@ class Game:
             for s in SOURCES
         }
         self.nid = {s: ix[f"nid{s}"] for s in VIEWS}
+        # passenger stints (build_index), keyed id << 32 | first frame
+        self.pst = {
+            s: {
+                "key": (ix[f"pst_id{s}"].astype(np.int64) << 32)
+                | ix[f"pst_first{s}"].astype(np.int64),
+                "id": ix[f"pst_id{s}"],
+                "last": ix[f"pst_last{s}"],
+                "src": ix[f"pst_src{s}"],
+            }
+            for s in VIEWS
+        }
         self.nlog = ix["nlog_start"], ix["nlog_frame"], ix["nlog_contents"]
         self.rest = {s: statefile.load(f"{base}.p{s}.cst") for s in (1, 2)}
         self._eff_age = {}  # view -> effect_ages, made when first read
+        # the passengers' own available abilities were asked for (layout 4)
+        self.pab_ok = {
+            s: bool(
+                json.loads(str(self.rest[s]["meta"])).get(
+                    "passenger_abilities_queried", False
+                )
+            )
+            for s in (1, 2)
+        }
         d = self.rest[1]
         self.meta = json.loads(str(d["meta"]))
         self.ruleset = self.meta["ruleset"]
@@ -432,6 +514,7 @@ class Game:
         t_end = t0 + (L - 1) * step
         rows, row_of = [], {}
         self._batches = {}  # own rows and neutrals share a view's batches
+        self._src_cache = {}  # passengers' last rows on the map (_passenger_source)
         self._uid_row = {
             s: np.full(len(self.rest[s]["unit_tag"]), -1, np.int64) for s in VIEWS
         }
@@ -456,7 +539,7 @@ class Game:
         for s in SOURCES:
             self._fill(out, s, t0, L, row_of, step=step)
         self._dead_rows(out, rows, t0, L, step=step)
-        self._batches = {}
+        self._batches, self._src_cache = {}, {}
         self._uid_row = None
         sw = (lambda o: 1 - o if o < 2 else o) if swap else (lambda o: o)
         out["owner"] = np.array(
@@ -724,7 +807,9 @@ class Game:
                         (s, int(u)) for u in cu[cs[c] : cs[c + 1]].tolist()
                     )
         # autocast: the observation never shows it, so each toggle's state is remembered
-        # per unit: (loop, on, raw ability id, unit ids) per view
+        # per unit: (loop, on, raw ability id, unit ids) per view. A toggle reaches the
+        # selected units that have the ability, as the engine lists their abilities at
+        # its loop
         self.autocast = {}
         for s in (1, 2):
             d = self.rest[s]
@@ -732,17 +817,36 @@ class Game:
             if "ac_loop" in d.files:
                 st = np.append(d["ac_start"], len(d["ac_unit"]))
                 for i in range(len(d["ac_loop"])):
-                    ev.append(
-                        (
-                            int(d["ac_loop"][i]),
-                            bool(d["ac_on"][i]),
-                            rule_ids().raw_ability(
-                                self.ruleset, int(d["ac_link"][i]), int(d["ac_cmd"][i])
-                            ),
-                            d["ac_unit"][st[i] : st[i + 1]].astype(np.int64),
-                        )
+                    loop = int(d["ac_loop"][i])
+                    abil = rule_ids().raw_ability(
+                        self.ruleset, int(d["ac_link"][i]), int(d["ac_cmd"][i])
                     )
+                    units = d["ac_unit"][st[i] : st[i + 1]].astype(np.int64)
+                    units = self._with_ability(s, units, loop, abil)
+                    ev.append((loop, bool(d["ac_on"][i]), abil, units))
             self.autocast[s] = ev
+
+    def _with_ability(self, s, units, loop, abil):
+        """The units of view s that can use raw ability abil at `loop` (frame loop - 1,
+        which shows the state before that loop's events). A unit the frame doesn't list
+        on the map (in a transport, gone), or a view whose abilities weren't queried,
+        keeps the toggle: nothing says it can't."""
+        if not len(units) or not json.loads(str(self.rest[s]["meta"])).get(
+            "abilities_queried", False
+        ):
+            return units
+        r, _ = self.views[s]
+        f = min(max(loop - 1, 0), self.F - 1)
+        u, l, fr = arrow_state.read_units(r, f // BATCH)
+        rows = np.nonzero(fr == f)[0]
+        where = {int(i): int(j) for i, j in zip(u["u_id"][rows], rows)}
+        off = np.asarray(l["ab_id"].offsets)
+        ab = l["ab_id"].values.to_numpy(zero_copy_only=False)
+        keep = []
+        for k in units.tolist():
+            j = where.get(k)
+            keep.append(j is None or abil in ab[off[j] : off[j + 1]])
+        return units[np.asarray(keep, bool)]
 
     def _actions(self, t0, L, row_of, swap, step=1):
         """Tokens in frames [t0, t0 + L * step): an action at loop l is binned into the
@@ -1041,14 +1145,28 @@ class Game:
                     )
                     out["type"][ff, r_] = u["u_type"][order[j]]
                     out["num"][ff, r_] = _carry(u, order[j])
+                    _null_unreported(out["num"][ff, r_], out["unk"][ff, r_])
         for off, idx, l in bags:
             offsets = np.asarray(l["pass_id"].offsets)
             if offsets[-1] == offsets[0]:
                 continue
-            vid, vty, vhp = (
-                l[k].values.to_numpy(zero_copy_only=False)
-                for k in ("pass_id", "pass_type", "pass_hp")
-            )
+            col = lambda k: l[k].values.to_numpy(zero_copy_only=False)
+            vid, vty, vhp = (col(k) for k in ("pass_id", "pass_type", "pass_hp"))
+            full = "pass_shield" in l  # layout 4: every PassengerUnit field
+            full_ab = full and self.pab_ok[s]
+            if full_ab:
+                ab_n = col("pass_ab_n").astype(np.int64)
+                ab_off = np.asarray(l["pab_id"].offsets)
+                ab_id = col("pab_id")
+                # passenger k's abilities: pab_id[ab_at[k] : ab_at[k] + ab_n[k]]
+                ab_at = np.zeros(len(ab_n), np.int64)
+                for i in range(len(offsets) - 1):
+                    a, b = offsets[i], offsets[i + 1]
+                    if b > a:
+                        ab_at[a:b] = ab_off[i] + np.cumsum(ab_n[a:b]) - ab_n[a:b]
+            if full:
+                vit = {k: col(f"pass_{k}") for k in PASS_VITALS}
+            ab_rows = []
             for local, i in enumerate(idx.tolist()):
                 raw_f = int(u["frame"][off + local])
                 if raw_f < t0 or (step > 1 and ((raw_f - t0) % step) != 0):
@@ -1057,7 +1175,8 @@ class Game:
                 if not 0 <= f < L:
                     continue
                 for it in range(offsets[i], offsets[i + 1]):
-                    r_, c = row_of.get((s, int(vid[it])), -1), row_of.get(
+                    pid = int(vid[it])
+                    r_, c = row_of.get((s, pid), -1), row_of.get(
                         (s, int(u["u_id"][off + local])), -1
                     )
                     if r_ < 0 or c < 0 or out["mask"][f, r_]:
@@ -1072,8 +1191,51 @@ class Game:
                         u["u_y"][off + local],
                         vty[it],
                     )
-                    out["num"][f, r_, 0] = float(vhp[it])
+                    out["id"][f, r_] = pid
+                    # what can't change inside, as last seen on the map; what the
+                    # transport's list reports, live; the rest null
+                    num = self._passenger_source(s, pid, raw_f)
+                    num[I["hp"]] = float(vhp[it])
+                    num[I["z"]] = float(u["u_z"][off + local])
+                    num[I["add_on"]] = -1
+                    if full:
+                        for k, v in vit.items():
+                            num[I[k]] = float(v[it])
+                    _null_unreported(num, out["unk"][f, r_], vitals=not full)
+                    out["num"][f, r_] = num
                     out["cargo_slot"][f, r_] = it - offsets[i] + 1
+                    if full_ab:
+                        a = ab_at[it]
+                        ab_rows += [(f, r_, q, ab_id[a + q]) for q in range(ab_n[it])]
+                        out["unk"][f, r_, UNK["abilities"]] = 0
+            if ab_rows:
+                a = np.asarray(ab_rows, np.int64)
+                out["ab_where"].append(a[:, :3])
+                out["ab_vals"].append(a[:, 3:4].astype(np.float32))
+
+    def _passenger_source(self, s, pid, raw_f):
+        """[len(RAW_NUMS)] view s's unit pid as last seen on the map before the stint in
+        a transport that holds frame raw_f (zeros if it never was: index pst_*)."""
+        key = (s, pid, raw_f)
+        pst = self.pst[s]
+        k = np.searchsorted(pst["key"], (pid << 32) | raw_f, side="right") - 1
+        src = -1
+        if k >= 0 and int(pst["id"][k]) == pid and raw_f <= int(pst["last"][k]):
+            src = int(pst["src"][k])
+        if src < 0:
+            return np.zeros(len(RAW_NUMS), np.float32)
+        key = (s, pid, src)
+        if key not in self._src_cache:
+            r, _ = self.views[s]
+            i = src // BATCH
+            if (s, i) not in self._batches:
+                self._batches[(s, i)] = arrow_state.read_units(r, i)
+            u, _, fr = self._batches[(s, i)]
+            j = np.nonzero((fr == src) & (u["u_id"] == pid))[0]
+            self._src_cache[key] = (
+                _raw(u, j[0]) if len(j) else np.zeros(len(RAW_NUMS), np.float32)
+            )
+        return self._src_cache[key].copy()
 
     def _order_target(self, bags, row):
         for off, idx, l in bags:
@@ -1119,6 +1281,7 @@ class Game:
                 "engaged_row",
                 "addon_row",
                 "cargo_slot",
+                "unk",
             ):
                 if key in out:
                     out[key][d0:, r_] = out[key][f0, r_]
@@ -1259,6 +1422,7 @@ def _blank(L, R):
     out["engaged_row"] = np.full((L, R), -1, np.int32)
     out["addon_row"] = np.full((L, R), -1, np.int32)
     out["cargo_slot"] = np.zeros((L, R), np.int16)
+    out["unk"] = np.zeros((L, R, len(UNKNOWN)), np.int8)
     for k in ("ord", "buff", "rally", "ab"):
         out[f"{k}_where"], out[f"{k}_vals"] = [], []
     return out
@@ -1266,6 +1430,9 @@ def _blank(L, R):
 
 # the raw numbers each row carries, unscaled: the model embeds them, the raw heads
 # predict them
+# PassengerUnit fields besides id, type and hp that a row carries (layout 4; their
+# energy_max is stored too, but no row has one)
+PASS_VITALS = ("hp_max", "shield", "shield_max", "energy")
 RAW_NUMS = (
     "hp",
     "shield",
@@ -1318,6 +1485,29 @@ def _set(out, u, src, fo, ro, game):
 QUEUE = 8  # order slots with targets (physics.RowHead); production is an order
 ORD_SLOTS = 9  # order and rally slot embeddings: 0..7, then one for 8 and later
 N_CARGO = 16  # 1..N_CARGO: a passenger's place in its transport's list, 0: none
+# what the engine doesn't report for a unit inside something (a transport, a gas
+# building): it changes there but no observation says how, so a row carries a null
+# (the value 0 and this bit) rather than a stale copy. vitals: shield and energy, only
+# in layout 4 views, which have every PassengerUnit field
+UNKNOWN = ("weapon_cooldown", "buffs", "on_screen", "engaged", "abilities", "vitals")
+UNK = {name: i for i, name in enumerate(UNKNOWN)}
+F2_ONSCREEN = 4  # extract_states: flags2 bit of is_on_screen
+
+
+def _null_unreported(num, unk, vitals=False):
+    """Nulls a row's [.., RAW_NUMS] numbers that the engine doesn't report while the
+    unit is inside, in place, and sets their bits in unk [.., len(UNKNOWN)]."""
+    num[..., I["weapon_cooldown"]] = 0
+    num[..., I["buff_remain"]] = 0
+    num[..., I["buff_max"]] = 0
+    num[..., I["engaged"]] = -1
+    num[..., I["flags2"]] = num[..., I["flags2"]].astype(np.int64) & ~F2_ONSCREEN
+    for k in ("weapon_cooldown", "buffs", "on_screen", "engaged", "abilities"):
+        unk[..., UNK[k]] = 1
+    if vitals:
+        num[..., I["shield"]] = 0
+        num[..., I["energy"]] = 0
+        unk[..., UNK["vitals"]] = 1
 
 
 def effect_ages(d, near=1.5):
@@ -1420,6 +1610,7 @@ def collate(windows, vocab, rng=None, drop_dense_slots=False):
         "num",
         "groups",
         "cargo_slot",
+        "unk",
     ):
         a0 = windows[0][k]
         fill = (

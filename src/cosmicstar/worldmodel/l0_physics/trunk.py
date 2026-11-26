@@ -530,6 +530,7 @@ class PhysicsEncoder(nn.Module):
             "num",
             "groups",
             "cargo_slot",
+            "unk",
             "ply_num",
             "grid",
         ):
