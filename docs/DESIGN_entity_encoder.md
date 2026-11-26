@@ -1,6 +1,6 @@
 # Entity encoder redesign: design draft (2026-11-25)
 
-Status: design only, nothing built. Replaces `UnitEncoder` and the order part of the L0 trunk's
+Status: being built (2026-11-26); see \"Build decisions\". Replaces `UnitEncoder` and the order part of the L0 trunk's
 inputs (`l0_physics/encoders.py`, `trunk.py`). Sizes, the remaining unit inputs and
 the other token types are still open (see the end).
 
@@ -312,12 +312,54 @@ embeddings.
 8. Rally tokens: per-rally rows with slot, point, target unit, and edges (the Arrow files
    already hold `rally_x`, `rally_y`, `rally_target`).
 
+## Build decisions (2026-11-26)
+
+Settled with the user before building; they override the sections above where they differ.
+
+1. **Reference tables:** one table per kind, indexed by raw engine id. A load-time check fails
+   the run if two of its rulesets give one id different meanings (within 5.0.14 all 10 rulesets
+   agree; 4134–4137 exist only in some). Per-ruleset offsets wait for a run that mixes
+   conflicting rulesets (5.0.17 differs at 22 ids).
+2. **Upgrade tokens: completed upgrades only,** from the tracker (`up_*`, both players, which
+   matches the merged two-view sample). Research in progress is already an order token (the
+   research ability plus its progress). Token = `Linear(E_upgrade[id]) + W_own · owner bits`.
+3. **Order and rally tokens are spatial only** (`t_mask = 0`, like effects), built at anchor
+   frames: they have no identity that is stable across frames.
+4. **Gated pooling per pair, not dense:** gather `q[unit]` and `k, v[ability]` at the real
+   (unit, ability) pairs, sigmoid, scale, `index_add`. Same math as the masked matmul, sized by
+   real counts. The dense version was ~310 MB per intermediate at training batch sizes (the
+   encoder sees 9 x 56 = 504 frames per batch, not 224).
+5. **Output heads stay as they are, minimally adapted:** orders carry both the raw id (for
+   `E_abil`) and the vocab index (for the queue and spawn heads); the available-ability head
+   grows from 4096 to 4160 columns; the queue head loses its 8 production slots; display and
+   cloak heads get 5 classes (they truncated 4 to 3 as well).
+6. **Effects use owner bits** instead of the unit owner embedding they borrowed.
+7. **Actions are unchanged** (family and button embeddings stay). Autocast still uses `E_abil`:
+   toggles convert (link, command) to a raw id through `ability_links.json`.
+8. **State inputs not covered above:** keep `z`, the `inside` one-hots, `alive` and log
+   `buff_max`; drop `engaged >= 0` and `parent_row >= 0` (edges carry them); HP and shields as
+   `log1p` of the absolute amount; the 5x5 terrain patch stays for now.
+9. **Sizes:** reference tables 64 wide, encoder width 128, 4 pooling heads, `d_k` 32.
+10. **Edges:** stacked pointer types (9, so 18 directed bias rows per head) instead of 3
+    hard-coded pointers.
+11. The `tubelet = 1` path keeps working but is not tuned.
+12. **Index rebuild:** fix `build_index` reading delta-encoded `u_owner` (own units' last frame
+    up to 63 frames early, so they dropped out of windows), and store per-frame order and rally
+    counts so the token budget counts the new tokens.
+13. **Old checkpoints are incompatible:** the strict-load test is skipped until a new run
+    exists; the inspector refuses a checkpoint whose encoder keys are missing.
+14. The spawn decoder keeps its own order tokens for now.
+
+Autocast defaults come from the season balance mod in the Battle.net cache (for 5.0.14
+`fe419789`), merged over core..void, reading both `Flags AutoCast/AutoCastOn` and the
+`InfoArray` `AutoBuild/AutoBuildOn` form (Carrier and Brood Lord hangars).
+
 ## Checks before building
 
-- **Blank rows in the Arrow views.** Each `*.units.arrow` view holds about 2.8M rows with type 0
-  and owner 0 next to a few thousand real unit rows. Reading the files directly inflated some
-  early counts (an "84% have no abilities" figure was mostly blank rows; on real own units 90.5%
-  have an ability set). Understand what those rows are, and redo counts through `game_store`.
+- **Blank rows in the Arrow views (resolved):** not blank. Unit columns are delta-encoded within
+  each 64-frame batch, so a raw read returns 0 for any unchanged value. Counts that filtered on
+  raw `u_type` / `u_owner` (including the rally-per-type table) saw only changed rows; redo them
+  through `game_store`.
 - **Auto-acquired targets:** whether a unit that acquires a target on its own gets an Attack
   order on it. A direct read suggested yes (83 of 92 engaged own units had an attack order,
   none had no order); confirm through the loader.
