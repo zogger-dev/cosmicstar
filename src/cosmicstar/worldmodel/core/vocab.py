@@ -40,10 +40,6 @@ class Vocab:
         self.producers = set(d.get("producers", []))
         self._cat_lut: np.ndarray | None = None
 
-    @property
-    def ability_map(self) -> dict[int, int]:
-        return self._abil
-
     @classmethod
     def load(cls, path: str | None = None) -> "Vocab":
         resolved = resolve_vocab_path(path)

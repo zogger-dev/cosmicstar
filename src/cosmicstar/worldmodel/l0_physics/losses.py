@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from scipy.optimize import linear_sum_assignment
 
 from ..core.constants import N_BUFF_IDS, N_RAW_ABILITY_IDS, PC_KEYS
-from ..data.game_store import C_DYNAMIC, NEUTRAL, PATCH, PROD, QUEUE, TOP
+from ..data.game_store import C_DYNAMIC, NEUTRAL, PATCH, QUEUE, TOP
 from .encoders import I, N_FLAGS, PLY_PROBE_IDX
 from .heads import (
     ACTIVE_FLAG_BITS,
@@ -206,10 +206,10 @@ class PhysicsLossesMixin:
         pos_w = torch.where(larva, 0.0, whole)
         pw_sum = pos_w.sum().clamp(min=1e-6)
 
-        disp_fp = n_fp[:, I["display"]].long().clamp(0, 3)
-        disp_ft = n_ft[:, I["display"]].long().clamp(0, 3)
-        cloak_fp = n_fp[:, I["cloak"]].long().clamp(0, 3)
-        cloak_ft = n_ft[:, I["cloak"]].long().clamp(0, 3)
+        disp_fp = n_fp[:, I["display"]].long().clamp(0, 4)
+        disp_ft = n_ft[:, I["display"]].long().clamp(0, 4)
+        cloak_fp = n_fp[:, I["cloak"]].long().clamp(0, 4)
+        cloak_ft = n_ft[:, I["cloak"]].long().clamp(0, 4)
         f_shifts = torch.arange(N_FLAGS, device=x_sc.device)
         flags_p_raw = n_fp[:, I["flags"]].long() | (n_fp[:, I["flags2"]].long() << 8)
         flags_t_raw = n_ft[:, I["flags"]].long() | (n_ft[:, I["flags2"]].long() << 8)
@@ -649,22 +649,18 @@ class PhysicsLossesMixin:
 
     @staticmethod
     def _gather_slots(b, at, total_bfr, dev):
-        """Gather [N, QUEUE + PROD] slot abilities and [N, QUEUE + PROD, 4] slot
-        regressions for flat indices `at` (handling duplicate indices cleanly)."""
+        """Gather [N, QUEUE] slot abilities and [N, QUEUE, 4] slot regressions for
+        flat indices `at` (handling duplicate indices cleanly)."""
         if "slot_abil" in b and "slot_reg" in b:
             return (
-                b["slot_abil"].reshape(-1, QUEUE + PROD)[at],
-                b["slot_reg"].reshape(-1, QUEUE + PROD, 4)[at],
+                b["slot_abil"].reshape(-1, QUEUE)[at],
+                b["slot_reg"].reshape(-1, QUEUE, 4)[at],
             )
         uq, inv = torch.unique(at, return_inverse=True)
         u_pos = torch.full((total_bfr,), -1, device=dev)
         u_pos[uq] = torch.arange(len(uq), device=dev)
-        u_abil = torch.zeros(
-            (len(uq), QUEUE + PROD), dtype=torch.long, device=dev
-        )
-        u_reg = torch.zeros(
-            (len(uq), QUEUE + PROD, 4), dtype=torch.float32, device=dev
-        )
+        u_abil = torch.zeros((len(uq), QUEUE), dtype=torch.long, device=dev)
+        u_reg = torch.zeros((len(uq), QUEUE, 4), dtype=torch.float32, device=dev)
         if len(b["ord_at"]):
             oq = b["ord_in_q"] if "ord_in_q" in b else (b["ord_slot"] < QUEUE)
             o_hit = u_pos[b["ord_at"][oq]]
@@ -673,20 +669,12 @@ class PhysicsLossesMixin:
                 o_sl = b["ord_slot"][oq][o_ok]
                 u_abil[o_hit[o_ok], o_sl] = b["ord_abil"][oq][o_ok]
                 u_reg[o_hit[o_ok], o_sl] = b["ord_feat"][oq][o_ok]
-        if len(b["prod_at"]):
-            pq = b["prod_in_q"] if "prod_in_q" in b else (b["prod_slot"] < PROD)
-            p_hit = u_pos[b["prod_at"][pq]]
-            p_ok = p_hit >= 0
-            if p_ok.any():
-                p_sl = QUEUE + b["prod_slot"][pq][p_ok]
-                u_abil[p_hit[p_ok], p_sl] = b["prod_abil"][pq][p_ok]
-                u_reg[p_hit[p_ok], p_sl, 3] = b["prod_feat"][pq][p_ok, 0]
         return u_abil[inv], u_reg[inv]
 
     def _sampled(self, p, b, bi, ui, ri, f_src, f_tgt, cap=4096, ptr_cap=1024):
         """The large outputs, on a sample of the scored tokens, rows whose queue,
         engaged target, or available-ability set changes across (f_src, f_tgt] first:
-        order and production slots, available abilities, and pointers over rows + -1."""
+        order slots, available abilities, and pointers over rows + -1."""
         B, F_, R = b["mask"].shape
         k = max(1, self.enc.tubelet)
         af_idx = f_src[:, None] + torch.arange(k, device=p.device)[None, :]

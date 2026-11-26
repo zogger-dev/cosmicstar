@@ -6,6 +6,7 @@ import glob
 import json
 import logging
 import os
+import re
 import threading
 from typing import Any
 
@@ -15,7 +16,6 @@ from ..core import Vocab, paths, runtime
 from ..core.tables import (
     EXCLUDE_FROM_CASUALTIES,
     ZERG_BUILD_COSTS,
-    load_ability_name_maps,
     load_unit_metadata,
 )
 from ..data import (
@@ -35,6 +35,10 @@ from .replay_hud import ReplayHudMixin
 
 logger = logging.getLogger(__name__)
 
+# Production abilities by the game data's own naming, as the extractor splits them
+# (scripts/pipeline/extract_states.py PRODUCTION): only for the production cards
+PRODUCTION_LINK = re.compile(r"Train|Research|AddOns|UpgradeTo|MorphTo|MorphBuilding", re.I)
+
 
 class WorldModelInspector(
     PhysicsFrameMixin,
@@ -48,10 +52,8 @@ class WorldModelInspector(
         vocab_path: str = paths.VOCAB_PATH,
         split_path: str = paths.SPLITS_PATH,
         unit_data_path: str = paths.UNIT_DATA_PATH,
-        rulesets_path: str = paths.RULESETS_PATH,
         ckpt: str = paths.DEFAULT_L0_CKPT,
         patch: str = "",
-        base_build: int = 94137,
         device: str = "cuda",
     ):
         self.lock = threading.Lock()
@@ -81,9 +83,7 @@ class WorldModelInspector(
         )
         self.zerg_build_costs: dict[str, tuple[int, int]] = dict(ZERG_BUILD_COSTS)
 
-        self.raw_abil_name, self.vocab_abil_name = load_ability_name_maps(
-            self.vocab, base_build=base_build, rulesets_path=rulesets_path
-        )
+        self._ruleset_names: dict[str, dict[str, Any]] = {}
 
         with open(split_path) as f:
             split = json.load(f)
@@ -204,29 +204,75 @@ class WorldModelInspector(
                 seen.append(p)
         return {"l0": seen[:25]}
 
+    def ruleset_names(self, ruleset: str) -> dict[str, Any]:
+        """Names from a game's own ruleset: 'abilities' {raw id: 'link/button'} (a
+        research's button is the upgrade's name), 'production' {raw ids of production
+        abilities} and 'upgrades' {raw id: name}."""
+        if ruleset not in self._ruleset_names:
+            rules = game_store.rule_ids().rules(ruleset)
+            # a research ability by the upgrade it gives, as the tracker names it
+            gives = {
+                u["ability_id"]: u["name"] for u in rules["upgrades"] if "ability_id" in u
+            }
+            abil = {}
+            for a in rules["abilities"]:
+                button = gives.get(a["ability_id"], a.get("button_name"))
+                parts = [a.get("link_name"), button]
+                abil[a["ability_id"]] = "/".join(p for p in parts if p) or a.get(
+                    "friendly_name", f"Abil_{a['ability_id']}"
+                )
+            abil[0] = "None"  # raw id 0 (Null): no order
+            self._ruleset_names[ruleset] = dict(
+                abilities=abil,
+                production={
+                    a["ability_id"]
+                    for a in rules["abilities"]
+                    if PRODUCTION_LINK.search(a.get("link_name") or "")
+                },
+                upgrades={u["upgrade_id"]: u["name"] for u in rules["upgrades"]},
+            )
+        return self._ruleset_names[ruleset]
+
     def load_checkpoint(self, path: str) -> None:
+        """Loads a checkpoint, refusing one whose unit encoder doesn't match this code
+        (missing or reshaped enc.entities.* tensors) instead of running it with a
+        random encoder. Other mismatched tensors are left as initialized."""
         with self.lock:
             ck = torch.load(path, map_location=self.device, weights_only=False)
             raw_m = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
             if isinstance(raw_m, dict):
                 sd = runtime.clean_state_dict(raw_m)
                 arch = infer_physics_arch(path, ck, sd)
-                if arch != self._model_arch:
-                    self._model_arch = arch
-                    self.model = Physics(
+                model = (
+                    Physics(
                         self.vocab,
                         self.avocab,
                         moving_neutrals=game_store.MOVING_NEUTRALS,
                         **arch,
-                    ).to(self.device).eval()
-                m_sd = self.model.state_dict()
+                    ).to(self.device)
+                    if arch != self._model_arch
+                    else self.model
+                )
+                m_sd = model.state_dict()
+                bad = [
+                    k
+                    for k, v in m_sd.items()
+                    if k.startswith("enc.entities.")
+                    and (k not in sd or sd[k].shape != v.shape)
+                ]
+                if bad:
+                    raise ValueError(
+                        f"{path}: {len(bad)} encoder tensors missing or reshaped (e.g."
+                        f" {', '.join(bad[:4])}): a checkpoint from before the entity"
+                        " encoder redesign (2026-11-26), which this code cannot run"
+                    )
                 ck_m = {
                     k: v
                     for k, v in sd.items()
                     if k in m_sd and m_sd[k].shape == v.shape
                 }
-                if ck_m:
-                    self.model.load_state_dict(ck_m, strict=False)
+                model.load_state_dict(ck_m, strict=False)
+                self.model, self._model_arch = model, arch
             self.model.eval()
             self.active_ckpt = path
             self._last_frame_cache.clear()

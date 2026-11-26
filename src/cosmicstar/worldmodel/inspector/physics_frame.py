@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from ..data.game_store import Game, I, NEUTRAL, QUEUE, collate
+from ..data.game_store import Game, I, NEUTRAL, collate
 
 
 class PhysicsFrameMixin:
@@ -45,7 +45,9 @@ class PhysicsFrameMixin:
             if counterfactual:
                 b = self._apply_counterfactual(b, f_curr, counterfactual)
 
-            analysis = self._forward_physics_frame(b, f_curr)
+            analysis = self._forward_physics_frame(
+                b, f_curr, self.ruleset_names(g.ruleset)
+            )
             map_payload = self._extract_map_payload(g, b, f_curr)
             hud_payload = self._extract_hud_and_production(
                 g, w, b, f_curr, int(loop_t), analysis["units"], meta_info
@@ -73,11 +75,23 @@ class PhysicsFrameMixin:
     ) -> dict[str, torch.Tensor]:
         """Clones batch `b` and applies counterfactual unit position/HP/deletion edits at `f_curr`."""
         b = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in b.items()}
+        R = b["mask"].shape[2]
         for row_idx in cf.get("deleted_rows", []):
             r = int(row_idx)
-            if 0 <= r < b["mask"].shape[2]:
+            if 0 <= r < R:
                 b["alive"][0, f_curr:, r] = False
                 b["mask"][0, f_curr:, r] = False
+                # its order and rally tokens are not masked with it: drop them too
+                for cols in (
+                    ("ord_at", "ord_abil", "ord_feat", "ord_in_q", "ord_slot",
+                     "ord_trow", "ord_abil_raw", "ord_slot9", "ord_left",
+                     "ord_has_tgt", "ord_xy"),
+                    ("rally_at", "rally_slot", "rally_trow", "rally_xy"),
+                ):
+                    at = b[cols[0]]
+                    keep = ~((at % R == r) & (at // R >= f_curr))
+                    for col in cols:
+                        b[col] = b[col][keep]
 
         for row_str, xy in cf.get("moved_rows", {}).items():
             r = int(row_str)
@@ -99,9 +113,11 @@ class PhysicsFrameMixin:
         return b
 
     def _forward_physics_frame(
-        self, b: dict[str, torch.Tensor], f_curr: int
+        self, b: dict[str, torch.Tensor], f_curr: int, names: dict[str, Any]
     ) -> dict[str, Any]:
-        """Runs `PhysicsEncoder` + next-tubelet transition head `g` on the ending tubelet."""
+        """Runs `PhysicsEncoder` + next-tubelet transition head `g` on the ending tubelet.
+        Token layout of a frame (or tubelet): [3 globals | R units | effects | orders |
+        rallies | upgrades | map cells]."""
         dev_type = "cuda" if str(self.device).startswith("cuda") else "cpu"
         with torch.no_grad(), torch.autocast(
             device_type=dev_type, dtype=torch.bfloat16, enabled=(dev_type == "cuda")
@@ -113,6 +129,7 @@ class PhysicsFrameMixin:
             ent_p = p_last[0, 0].float()  # [R, d_tube]
             glob_s = upd["glob"][0, -1].float()  # [3, d_tube]
             eff_s = upd["eff"][0, -1].float()  # [X_t, d_tube]
+            set_s = {k: upd[k][0, -1].float() for k in ("ord", "rally", "upg")}
 
         mask = b["mask"][0, f_curr] & b["alive"][0, f_curr] & (b["inside"][0, f_curr] == 0)
         R = int(mask.shape[0])
@@ -156,8 +173,15 @@ class PhysicsFrameMixin:
             else np.zeros(R, dtype=np.float32)
         )
         num_np = b["num"][0, f_curr].detach().cpu().numpy()
-        abil_np = b["slot_abil"][0, f_curr, :, 0].detach().cpu().numpy().astype(int)
-        prod_np = b["slot_abil"][0, f_curr, :, QUEUE].detach().cpu().numpy().astype(int)
+        abil_names = names["abilities"]
+        ord_at = b["ord_at"].cpu().numpy()
+        ord_raw = b["ord_abil_raw"].cpu().numpy()
+        ord_slot = b["ord_slot9"].cpu().numpy()
+        ord_xy = b["ord_xy"].cpu().numpy()
+        now = np.nonzero(ord_at // R == f_curr)[0]  # B = 1: flat (f, r) is f * R + r
+        cur_abil = {
+            int(ord_at[i] % R): int(ord_raw[i]) for i in now if ord_slot[i] == 0
+        }  # each row's current order (raw id)
         raw_own_np = b["owner"][0].detach().cpu().numpy().astype(int)
         center_xy = b["center"][0].detach().cpu().numpy()
         cx, cy = float(center_xy[0]), float(center_xy[1])
@@ -181,8 +205,7 @@ class PhysicsFrameMixin:
                     "food": 0.0,
                 },
             )
-            a_id = int(abil_np[r])
-            p_id = int(prod_np[r])
+            a_id = cur_abil.get(r, 0)
             units_out.append(
                 {
                     "row": r,
@@ -210,8 +233,7 @@ class PhysicsFrameMixin:
                     "radius": round(max(0.35, float(num_np[r, I["radius"]])), 2),
                     "facing": round(float(num_np[r, I["facing"]]), 2),
                     "weapon_cd": round(float(num_np[r, I["weapon_cooldown"]]), 1),
-                    "order_abil": self.vocab_abil_name.get(a_id, f"Abil_{a_id}"),
-                    "prod_abil": self.vocab_abil_name.get(p_id, f"Abil_{p_id}"),
+                    "order_abil": abil_names.get(a_id, f"Abil_{a_id}"),
                     "pca_rgb": pca_rgb_by_row[r],
                 }
             )
@@ -260,6 +282,61 @@ class PhysicsFrameMixin:
                         "owner": 0,
                     }
                 )
+
+        # order, rally and upgrade tokens: a frame's items in list order are its set's
+        # places (trunk._set_slots)
+        own_of = lambda r: 0 if int(raw_own_np[r]) == NEUTRAL else int(raw_own_np[r]) + 1
+        rly_at = b["rally_at"].cpu().numpy()
+        rly_now = np.nonzero(rly_at // R == f_curr)[0]
+        rly_slot, rly_xy = b["rally_slot"].cpu().numpy(), b["rally_xy"].cpu().numpy()
+        upg_now = np.nonzero(b["upg_at"].cpu().numpy() == f_curr)[0]
+        upg_id, upg_ply = b["upg_id"].cpu().numpy(), b["upg_player"].cpu().numpy()
+        items = dict(
+            ord=[
+                (
+                    "order",
+                    f"{abil_names.get(int(ord_raw[i]), f'Abil_{int(ord_raw[i])}')}"
+                    f" s{int(ord_slot[i])} of #{int(ord_at[i] % R)}",
+                    ord_xy[i],
+                    own_of(int(ord_at[i] % R)),
+                )
+                for i in now
+            ],
+            rally=[
+                (
+                    "rally",
+                    f"Rally s{int(rly_slot[i])} of #{int(rly_at[i] % R)}",
+                    rly_xy[i],
+                    own_of(int(rly_at[i] % R)),
+                )
+                for i in rly_now
+            ],
+            upg=[
+                (
+                    "upgrade",
+                    names["upgrades"].get(int(upg_id[i]), f"Upgrade_{int(upg_id[i])}"),
+                    (cx, cy),
+                    int(upg_ply[i]) + 1,
+                )
+                for i in upg_now
+            ],
+        )
+        tok_i = T_t + eff_s.shape[0]
+        for key in ("ord", "rally", "upg"):
+            for j, (kind, label, xy, owner) in enumerate(items[key]):
+                active_tok_ids.append(tok_i + j)
+                active_vecs.append(set_s[key][j])
+                tokens_out.append(
+                    {
+                        "tok_idx": tok_i + j,
+                        "kind": kind,
+                        "label": label,
+                        "x": round(float(xy[0]), 2),
+                        "y": round(float(xy[1]), 2),
+                        "owner": owner,
+                    }
+                )
+            tok_i += set_s[key].shape[0]
 
         mat_np = torch.stack(active_vecs, dim=0).cpu().numpy()
         self._last_frame_cache = {

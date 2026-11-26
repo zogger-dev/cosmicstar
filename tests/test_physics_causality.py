@@ -7,6 +7,7 @@ import os
 import sys
 from pathlib import Path
 
+import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
@@ -21,6 +22,8 @@ from cosmicstar.worldmodel.data import (  # noqa: E402
 )
 
 L = 16
+SETS = ("ord", "rally", "upg")  # the trunk's order, rally and upgrade token outputs
+MOVE = 16  # raw ability id of move/Move: a point-targeted order
 
 
 def load(tubelet=4):
@@ -66,16 +69,60 @@ def load(tubelet=4):
     )
 
 
+def set_diff(a, c):
+    """[B, steps] largest change of the order, rally and upgrade tokens that are real
+    in both a and c (sets padded to different sizes compare their common places)."""
+    out = []
+    for k in SETS:
+        n = min(a[k].shape[2], c[k].shape[2])
+        if n:
+            both = a[f"{k}_valid"][:, :, :n] & c[f"{k}_valid"][:, :, :n]
+            out.append(((a[k][:, :, :n] - c[k][:, :, :n]).abs().amax(-1) * both).amax(2))
+    return out
+
+
 def diff(a, c):
-    """Largest change per step/frame across rows, cells and globals."""
+    """Largest change per step/frame across rows, cells, globals and the real order,
+    rally and upgrade tokens."""
     return torch.stack(
         [(a[k] - c[k]).flatten(2).abs().amax(2) for k in ("ent", "cells", "glob")]
+        + set_diff(a, c)
     ).amax(0)[0]
+
+
+def add_orders(c, vocab, at, slot, raw=MOVE, dxy=(0.0, 0.0), progress=0.0):
+    """Appends point-targeted orders at flat places at = f * R + r (batch of one) to
+    every order field the loader gives: the heads' vocab index, slot and features, and
+    the trunk's raw id, slot (capped at 8), work left, target flag and place (the
+    issuer's place plus dxy, in map units)."""
+    R = c["mask"].shape[2]
+    at = torch.as_tensor(at, dtype=torch.long)
+    n = len(at)
+    f, r = at // R, at % R
+    sl = torch.full((n,), slot, dtype=torch.long)
+    xy = torch.stack([c["x"][0, f, r], c["y"][0, f, r]], -1) + torch.tensor(dxy)
+    rel = torch.tensor(dxy) / c["half"][0]
+    new = dict(
+        ord_at=at,
+        ord_abil=torch.from_numpy(vocab.ability_index(np.full(n, raw)).astype(np.int64)),
+        ord_slot=sl.clamp(max=physics_data.QUEUE - 1),
+        ord_in_q=sl < physics_data.QUEUE,
+        ord_trow=torch.full((n,), -1, dtype=torch.long),
+        ord_feat=torch.cat([rel, torch.tensor([0.0, progress])])[None].repeat(n, 1),
+        ord_abil_raw=torch.full((n,), raw, dtype=torch.long),
+        ord_slot9=sl.clamp(max=physics_data.ORD_SLOTS - 1),
+        ord_left=torch.full((n,), 1.0 - progress),
+        ord_has_tgt=torch.zeros(n, dtype=torch.bool),
+        ord_xy=xy.float(),
+    )
+    for k_, v in new.items():
+        c[k_] = torch.cat([c[k_], v.to(c[k_].dtype)])
 
 
 @torch.no_grad()
 def check_mode(tubelet):
     torch.manual_seed(0)
+    vocab = Vocab.load(paths.VOCAB_PATH)
     model, b, t = load(tubelet=tubelet)
     enc = model.enc
     k = max(1, tubelet)
@@ -273,10 +320,69 @@ def check_mode(tubelet):
         )
         valid_m = b["mask"][:, kf_idx]
         change = max(
-            change, ((clean["ent"] - a["ent"]).abs().amax(-1) * valid_m).max()
+            change,
+            ((clean["ent"] - a["ent"]).abs().amax(-1) * valid_m).max(),
+            *(x.max() for x in set_diff(clean, a)),
         )
         print("change an absent row, others", f"{change:.0e}", flush=True)
         assert change < tol
+
+    # abilities and buffs of an absent row: (unit, item) pairs that are masked out. A
+    # live row is masked here, since a window can have every row present at its anchors
+    c0 = {k_: v.clone() for k_, v in b.items()}
+    r = int(b["mask"][0, t_anc].nonzero()[-1, 0])
+    c0["mask"][0, t_anc, r] = c0["alive"][0, t_anc, r] = False
+    a0, u0 = enc(c0)
+    c = {k_: v.clone() for k_, v in c0.items()}
+    at_r = torch.tensor([t_anc * R_ + r] * 2)
+    c["ab_at"] = torch.cat([c["ab_at"], at_r])
+    c["ab_id"] = torch.cat([c["ab_id"], torch.tensor([MOVE, 23])])
+    c["buff_at"] = torch.cat([c["buff_at"], at_r[:1]])
+    c["buff_id"] = torch.cat([c["buff_id"], torch.tensor([5])])
+    a, u = enc(c)
+    pair_leak = max(diff(a0, a).max().item(), diff(u0, u).max().item())
+    print(f"pairs of an absent row: {pair_leak:.0e}", flush=True)
+    assert pair_leak < tol
+
+    # empty available-ability and buff sets: finite outputs, no NaN from the pools
+    c = {k_: v.clone() for k_, v in b.items()}
+    for k_ in ("ab_at", "ab_id", "buff_at", "buff_id"):
+        c[k_] = c[k_][:0]
+    a, u = enc(c)
+    assert all(torch.isfinite(v).all() for v in (*a.values(), *u.values()))
+    print("empty ability and buff sets: finite", flush=True)
+
+    # order, rally and upgrade tokens added at the last anchor reach none of the
+    # earlier steps. More orders than any frame has grows the order set, so every
+    # earlier frame also gets more padded order tokens, which must change nothing (the
+    # longer sequence changes summation order: float noise near 1e-6, under tol)
+    m_l = L // k - 1
+    f_l = m_l * k + (k - 1)
+    live_l = b["mask"][0, f_l].nonzero().flatten()
+    r_l = int(live_l[0])
+    n_add = clean["ord"].shape[2] + 1
+    c = {k_: v.clone() for k_, v in b.items()}
+    add_orders(c, vocab, [f_l * R_ + r_l] * n_add, slot=0, dxy=(2.0, 1.0))
+    c["ord_slot9"][-n_add:] = torch.arange(n_add).clamp(max=physics_data.ORD_SLOTS - 1)
+    for k_, v in (
+        ("rally_at", f_l * R_ + r_l),
+        ("rally_slot", 0),
+        ("rally_trow", int(live_l[-1])),
+        ("upg_at", f_l),
+        ("upg_player", 0),
+        ("upg_id", 1),
+    ):
+        c[k_] = torch.cat([c[k_], torch.tensor([v], dtype=c[k_].dtype)])
+    c["rally_xy"] = torch.cat([c["rally_xy"], c["ord_xy"][-1:] + 4.0])
+    a, u = enc(c)
+    assert a["ord"].shape[2] > clean["ord"].shape[2]  # the set grew: more padding
+    dc, du = diff(clean, a), diff(upd, u)
+    print(
+        "add tokens at the last anchor clean",
+        [f"{x:.0e}" for x in dc.tolist()],
+        flush=True,
+    )
+    assert dc[:m_l].max() < tol and du[:m_l].max() < tol and dc[m_l].item() > tol
 
     # Non-anchor sub-frame invariance & effect tubelet causality when k > 1
     if k > 1:
@@ -461,15 +567,7 @@ def check_mode(tubelet):
             extra_at = [f_slast * R_tot + r_ord]
             if k > 1 and f_s0 > 0:
                 extra_at.append((f_s0 - 1) * R_tot + r_ord)
-            n_ex = len(extra_at)
-            b_oc2["ord_at"] = torch.cat([b_oc2["ord_at"], torch.tensor(extra_at, dtype=torch.long)])
-            b_oc2["ord_abil"] = torch.cat([b_oc2["ord_abil"], torch.ones(n_ex, dtype=torch.long)])
-            b_oc2["ord_slot"] = torch.cat([b_oc2["ord_slot"], torch.ones(n_ex, dtype=torch.long)])
-            b_oc2["ord_in_q"] = torch.cat([b_oc2["ord_in_q"], torch.ones(n_ex, dtype=torch.bool)])
-            b_oc2["ord_trow"] = torch.cat([b_oc2["ord_trow"], torch.full((n_ex,), -1, dtype=torch.long)])
-            b_oc2["ord_feat"] = torch.cat(
-                [b_oc2["ord_feat"], torch.tensor([[0.35, -0.25, 0.0, 0.0]] * n_ex)]
-            )
+            add_orders(b_oc2, vocab, extra_at, slot=1, dxy=(3.0, -2.0))
             with torch.no_grad():
                 _, u_oc = model.enc(b_oc1)
                 nxt_oc = {k_: v[:, m_start:m_end] for k_, v in u_oc.items() if k_ != "act"}
@@ -509,22 +607,7 @@ def check_mode(tubelet):
         # Inject a queued point-targeted order (slot=1) on a live unit at f_s0
         if len(live_r0):
             r_q = int(live_r0[0])
-            at_q = torch.tensor([f_s0 * R_tot + r_q], dtype=torch.long)
-            b_grad["ord_at"] = torch.cat([b_grad["ord_at"], at_q])
-            b_grad["ord_abil"] = torch.cat([b_grad["ord_abil"], torch.tensor([1], dtype=torch.long)])
-            b_grad["ord_slot"] = torch.cat([b_grad["ord_slot"], torch.tensor([1], dtype=torch.long)])
-            b_grad["ord_in_q"] = torch.cat([b_grad["ord_in_q"], torch.tensor([True])])
-            b_grad["ord_trow"] = torch.cat([b_grad["ord_trow"], torch.tensor([-1], dtype=torch.long)])
-            b_grad["ord_feat"] = torch.cat(
-                [b_grad["ord_feat"], torch.tensor([[-0.15, 0.25, 0.0, 0.0]], dtype=torch.float32)]
-            )
-            # the trunk's order token for it: raw ability, slot, work left, no target, at its issuer
-            b_grad["ord_abil_raw"] = torch.cat([b_grad["ord_abil_raw"], torch.tensor([1])])
-            b_grad["ord_slot9"] = torch.cat([b_grad["ord_slot9"], torch.tensor([1])])
-            b_grad["ord_left"] = torch.cat([b_grad["ord_left"], torch.tensor([1.0])])
-            b_grad["ord_has_tgt"] = torch.cat([b_grad["ord_has_tgt"], torch.tensor([False])])
-            xy_q = torch.stack([b_grad["x"][0, f_s0, r_q], b_grad["y"][0, f_s0, r_q]])
-            b_grad["ord_xy"] = torch.cat([b_grad["ord_xy"], xy_q[None]])
+            add_orders(b_grad, vocab, [f_s0 * R_tot + r_q], slot=1, dxy=(-2.0, 3.0))
 
         X_add = 12
         pad_eg = lambda t_, val=0: (

@@ -14,7 +14,7 @@ import torch
 
 from ..core.constants import PC
 from ..data import statefile
-from ..data.game_store import Game, I, QUEUE
+from ..data.game_store import Game, I
 from .map_s2ma import clean_player_name
 
 logger = logging.getLogger(__name__)
@@ -179,6 +179,15 @@ class ReplayHudMixin:
         "factoryreactor": "Reactor",
         "starporttechlab": "TechLab",
         "starportreactor": "Reactor",
+        # the rules dumps' button names
+        "techlabbarracks": "TechLab",
+        "techlabfactory": "TechLab",
+        "techlabstarport": "TechLab",
+        "morphtooverlordtransport": "OverlordTransport",
+        "helliontank": "Hellbat",
+        "lurkermp": "Lurker",
+        "guardianmp": "Guardian",
+        "devourermp": "Devourer",
     }
 
     @classmethod
@@ -387,9 +396,9 @@ class ReplayHudMixin:
             },
         }
 
-        # 2. Production queue (actively building slot 0 only!)
-        pw_list = w.get("prod_where", [])
-        pv_list = w.get("prod_vals", [])
+        # 2. Production: the orders being worked on that the ruleset names production:
+        # slot 0, and slot 1 once it has progress (a Reactor runs two at once)
+        names = self.ruleset_names(g.ruleset)
         EXCLUDE_FROM_FORCES = {
             "egg", "larva",
             "banelingcocoon", "ravagercocoon",
@@ -402,11 +411,15 @@ class ReplayHudMixin:
             2: defaultdict(lambda: {"count": 0, "max_prog": 0.0, "category": "unit"}),
         }
 
-        # Iterate all production chunks and assign each order to its producer's true owner
-        for wh, vl in zip(pw_list, pv_list):
-            if wh is None or vl is None or len(wh) == 0:
-                continue
-            mask = (wh[:, 0] == f_curr) & (wh[:, 2] == 0)
+        # Iterate all order chunks and assign each order to its producer's true owner;
+        # values: raw ability, target x, y, target row, progress, has a target
+        for wh, vl in zip(w["ord_where"], w["ord_vals"]):
+            prog_all = np.nan_to_num(vl[:, 4], nan=0.0)
+            mask = (
+                (wh[:, 0] == f_curr)
+                & ((wh[:, 2] == 0) | ((wh[:, 2] == 1) & (prog_all > 0)))
+                & np.isin(vl[:, 0].astype(np.int64), list(names["production"]))
+            )
             for i in np.where(mask)[0]:
                 r = int(wh[i, 1])
                 owner = unit_by_row.get(r, {}).get("owner")
@@ -416,9 +429,8 @@ class ReplayHudMixin:
                 if owner not in (1, 2):
                     continue
                 raw_abil = int(vl[i, 0])
-                prog = float(vl[i, 1])
-                tok = self.vocab.ability_map.get(raw_abil)
-                ab_str = self.vocab_abil_name.get(tok, "") if tok is not None else ""
+                prog = float(prog_all[i])
+                ab_str = names["abilities"].get(raw_abil, "")
                 raw_name, cat = self._parse_prod_abil_name(ab_str)
                 if not raw_name:
                     continue
@@ -443,7 +455,7 @@ class ReplayHudMixin:
                         prod_groups[own][sname]["category"] = "structure"
 
             if u.get("name", "").lower() in EXCLUDE_FROM_FORCES:
-                target_abil = u.get("prod_abil") or u.get("order_abil")
+                target_abil = u.get("order_abil")
                 if target_abil and target_abil not in ("None", "Unknown"):
                     t_name, t_cat = self._parse_prod_abil_name(target_abil)
                     if t_name and t_name not in prod_groups[own]:

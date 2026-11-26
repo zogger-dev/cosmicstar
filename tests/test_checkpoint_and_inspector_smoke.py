@@ -42,6 +42,14 @@ def test_strict_checkpoint_loading() -> None:
             moving_neutrals=game_store.MOVING_NEUTRALS,
             **arch,
         ).to(dev).eval()
+        if any(k.startswith("enc.entities.") and k not in sd_l0 for k in m_l0.state_dict()):
+            # old checkpoints are incompatible with the entity encoder redesign
+            # (2026-11-26); this check resumes once DEFAULT_L0_CKPT names a new run
+            print(
+                f"[SKIP] L0 Physics strict=True: {paths.DEFAULT_L0_CKPT} predates the"
+                " entity encoder redesign; point DEFAULT_L0_CKPT at a new run"
+            )
+            return
         m_l0.load_state_dict(sd_l0, strict=True)
         print(
             f"[OK] L0 Physics strict=True ({len(sd_l0)} tensors, dh={arch['dh']}, rope_lo={arch['rope_lo']})"
@@ -51,7 +59,12 @@ def test_strict_checkpoint_loading() -> None:
 def test_inspector_end_to_end_smoke() -> None:
     if not (torch.cuda.is_available() and os.path.isdir(paths.GAMES_DIR)):
         return
-    insp = WorldModelInspector()
+    insp = WorldModelInspector(ckpt="")
+    if os.path.exists(paths.DEFAULT_L0_CKPT):
+        try:
+            insp.load_checkpoint(paths.DEFAULT_L0_CKPT)
+        except ValueError as e:  # refused: it predates the entity encoder redesign
+            print(f"[SKIP] default checkpoint refused, inspecting an untrained model: {e}")
     assert len(insp.catalog) > 0
     gid = insp.catalog[0]["gid"]
     fr = insp.inspect_frame(gid, loop_t=1500, window_len=8)

@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from ..core.constants import C_GROUPS, N_BUFF_IDS, N_EFFECT_IDS, N_RAW_ABILITY_IDS
-from ..data.game_store import NEUTRAL, PROD, QUEUE
+from ..data.game_store import NEUTRAL, QUEUE
 from ..nn.attention import Heads, PairAttend
 from ..nn.layers import mlp
 from ..nn.rope import ROPE_SHORTEST, RoPE2D, cos_sin, rotate
@@ -45,10 +45,10 @@ class RowHead(nn.Module):
         self.reg = nn.Linear(d, 2 + len(REG))
         self.flags, self.display, self.cloak = (
             nn.Linear(d, N_FLAGS),
-            nn.Linear(d, 4),
-            nn.Linear(d, 4),
+            nn.Linear(d, 5),  # display_type 1..4 (0 unused)
+            nn.Linear(d, 5),  # cloak 0..4
         )
-        self.slot = nn.Embedding(QUEUE + PROD, d)
+        self.slot = nn.Embedding(QUEUE, d)
         self.anc_abil_emb = nn.Embedding(n_abilities, d)
         self.anc_reg_proj = mlp(4, d)
         self.slot_heads = max(1, min(4, d // 32))
@@ -59,11 +59,11 @@ class RowHead(nn.Module):
         self.slot_n2 = nn.LayerNorm(d)
         self.slot_mix = mlp(d, d, 2 * d)
         self.slot_abil = nn.Linear(d, n_abilities)
-        self.abil_shift = nn.Linear(d, (QUEUE + PROD) * (QUEUE + PROD))
+        self.abil_shift = nn.Linear(d, QUEUE * QUEUE)
         nn.init.zeros_(self.abil_shift.weight)
         nn.init.zeros_(self.abil_shift.bias)
-        self.reg_route = nn.Linear(d, QUEUE + PROD + 1)
-        self.reg_route_diag = nn.Linear(d, QUEUE + PROD)
+        self.reg_route = nn.Linear(d, QUEUE + 1)
+        self.reg_route_diag = nn.Linear(d, QUEUE)
         nn.init.zeros_(self.reg_route_diag.weight)
         nn.init.zeros_(self.reg_route_diag.bias)
         self.slot_reg = nn.Linear(
@@ -150,10 +150,10 @@ class RowHead(nn.Module):
             1, ins_fp.long().clamp(0, 2)[:, None], self.stay_inside(x).float()
         )
         disp_l = self.display(x).float().scatter_add(
-            1, disp_fp.long().clamp(0, 3)[:, None], self.stay_display(x).float()
+            1, disp_fp.long().clamp(0, 4)[:, None], self.stay_display(x).float()
         )
         cloak_l = self.cloak(x).float().scatter_add(
-            1, cloak_fp.long().clamp(0, 3)[:, None], self.stay_cloak(x).float()
+            1, cloak_fp.long().clamp(0, 4)[:, None], self.stay_cloak(x).float()
         )
         flags_l = self.flags(x).float() + self.stay_flags(x).float() * (
             2.0 * flags_fp.float() - 1.0
@@ -198,7 +198,7 @@ class RowHead(nn.Module):
         return logits
 
     def slots(self, x, anc_abil=None, anc_reg=None):
-        N, S_q, d = len(x), QUEUE + PROD, x.shape[-1]
+        N, S_q, d = len(x), QUEUE, x.shape[-1]
         h = x[:, None] + self.slot.weight[None].to(x.dtype)
         if anc_abil is not None and anc_reg is not None and N > 0:
             anc_in = torch.cat(

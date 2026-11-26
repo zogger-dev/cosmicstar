@@ -452,7 +452,7 @@ def main():
         "--tokens",
         type=int,
         default=3900,
-        help="budget of a pass: windows x (most rows + 259)",
+        help="budget of a pass: windows x (most rows + order and rally tokens + 259)",
     )
     ap.add_argument(
         "--bucket",
@@ -728,6 +728,10 @@ def main():
             flush=True,
         )
 
+    # Checkpoints from before the entity encoder redesign (2026-11-26) are
+    # incompatible: --resume loads strictly and fails on them; --init_from copies only
+    # tensors whose name and shape match, so their encoder, edge biases and resized
+    # heads start fresh at new_lr_mult x the learning rate
     start, ck = 0, None
     new_param_names = set()
     if args.resume:

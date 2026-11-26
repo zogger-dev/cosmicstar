@@ -964,9 +964,9 @@ class Game:
                             out["groups"][f, r_, k] = 1
 
     def _bags(self, out, bags, src, fo, ro, s):
-        """Orders, production, buffs and rally points of the window's rows, as flat
-        lists: (frame, row, ...). An order's or rally's target becomes its row, plus
-        whether it targets a unit at all, row or not."""
+        """Orders, buffs, rally points and available abilities of the window's rows, as
+        flat lists: (frame, row, ...). An order's or rally's target becomes its row,
+        plus whether it targets a unit at all, row or not."""
         pos = np.full(sum(len(b[1]) for b in bags), -1, np.int64)
         pos[src] = np.arange(len(src))
         for off, idx, l in bags:
@@ -977,7 +977,6 @@ class Game:
             orig = idx[sel]
             for name, arrs in (
                 ("ord", ("ord_abil", "ord_tx", "ord_ty", "ord_target", "ord_progress")),
-                ("prod", ("prod_abil", "prod_progress")),
                 ("buff", ("b_id",)),
                 ("rally", ("rally_x", "rally_y", "rally_target")),
                 ("ab", ("ab_id",)),
@@ -1260,7 +1259,7 @@ def _blank(L, R):
     out["engaged_row"] = np.full((L, R), -1, np.int32)
     out["addon_row"] = np.full((L, R), -1, np.int32)
     out["cargo_slot"] = np.zeros((L, R), np.int16)
-    for k in ("ord", "prod", "buff", "rally", "ab"):
+    for k in ("ord", "buff", "rally", "ab"):
         out[f"{k}_where"], out[f"{k}_vals"] = [], []
     return out
 
@@ -1316,7 +1315,7 @@ def _set(out, u, src, fo, ro, game):
     out["num"][fo, ro] = _raw(u, src)
 
 
-QUEUE, PROD = 8, 8  # order and production slots with targets (physics.RowHead)
+QUEUE = 8  # order slots with targets (physics.RowHead); production is an order
 ORD_SLOTS = 9  # order and rally slot embeddings: 0..7, then one for 8 and later
 N_CARGO = 16  # 1..N_CARGO: a passenger's place in its transport's list, 0: none
 
@@ -1485,15 +1484,11 @@ def collate(windows, vocab, rng=None, drop_dense_slots=False):
         np.stack([np.asarray(w["loops"], np.int64) for w in windows])
     )  # [B, F]: each frame's game loop
     flat = lambda b, wh: (b * F_ + wh[:, 0]) * R + wh[:, 1]
-    bags = {k: ([], []) for k in ("ord", "prod", "buff", "rally", "ab")}
+    bags = {k: ([], []) for k in ("ord", "buff", "rally", "ab")}
     ord_row = np.full((B, F_, R, QUEUE), -1, np.int32)
     rally = np.zeros((B, F_, R, 4), np.float32)
-    slot_abil = np.zeros(
-        (B, F_, R, QUEUE + PROD), np.int32 if drop_dense_slots else np.int64
-    )
-    slot_reg = (
-        None if drop_dense_slots else np.zeros((B, F_, R, QUEUE + PROD, 4), np.float32)
-    )
+    slot_abil = np.zeros((B, F_, R, QUEUE), np.int32 if drop_dense_slots else np.int64)
+    slot_reg = None if drop_dense_slots else np.zeros((B, F_, R, QUEUE, 4), np.float32)
     for b, w in enumerate(windows):
         for k in bags:
             if w[f"{k}_where"]:
@@ -1564,32 +1559,6 @@ def collate(windows, vocab, rng=None, drop_dense_slots=False):
     out["ord_xy"] = torch.from_numpy(
         _token_xy(out, bh(at), wh, v[:, 1:3], v[:, 3], point_first=True)
     )
-    at, wh, v = cat("prod")
-    ab = (
-        vocab.ability_index(v[:, 0].astype(np.int64)).astype(np.int64)
-        if len(v)
-        else np.zeros(0, np.int64)
-    )
-    feat = (
-        np.stack([v[:, 1], wh[:, 2] / 5], 1).astype(np.float32)
-        if len(v)
-        else np.zeros((0, 2), np.float32)
-    )
-    if len(at):
-        bb = bh(at)
-        q = wh[:, 2] < PROD
-        slot_abil[bb[q], wh[q, 0], wh[q, 1], QUEUE + wh[q, 2]] = ab[q]
-        if slot_reg is not None:
-            slot_reg[bb[q], wh[q, 0], wh[q, 1], QUEUE + wh[q, 2], 3] = v[q, 1]
-    else:
-        q = np.zeros(0, bool)
-    out["prod_at"], out["prod_abil"], out["prod_feat"] = (
-        torch.from_numpy(at.astype(np.int64)),
-        torch.from_numpy(ab),
-        torch.from_numpy(feat),
-    )
-    out["prod_in_q"] = torch.from_numpy(q)
-    out["prod_slot"] = torch.from_numpy(np.minimum(wh[:, 2], PROD - 1).astype(np.int64))
     at, wh, v = cat("buff")
     out["buff_at"], out["buff_id"] = torch.from_numpy(
         at.astype(np.int64)

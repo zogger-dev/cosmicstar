@@ -1,12 +1,11 @@
-"""SC2 unit/ability metadata catalogs and casualty/cancellation cost tables."""
+"""SC2 unit metadata catalogs and casualty/cancellation cost tables."""
 
 from __future__ import annotations
 
 import json
 from typing import Any
 
-from .paths import RULESETS_PATH, UNIT_DATA_PATH
-from .vocab import Vocab
+from .paths import UNIT_DATA_PATH
 
 # Temporary / 0-cost summoned / auxiliary units excluded from combat casualty tallies.
 # Note: Carrier `Interceptor`s are intentionally NOT excluded — docking inside a Carrier
@@ -92,28 +91,3 @@ def load_unit_metadata(unit_data_path: str = UNIT_DATA_PATH) -> dict[int, dict[s
             "category": cat,
         }
     return out
-
-
-def load_ability_name_maps(
-    vocab: Vocab,
-    base_build: int = 94137,
-    rulesets_path: str = RULESETS_PATH,
-) -> tuple[dict[int, str], dict[int, str]]:
-    """Returns `(raw_abil_name, vocab_abil_name)` lookup dictionaries for `base_build`."""
-    with open(rulesets_path) as f:
-        rs_doc = json.load(f)
-    rs = rs_doc["rulesets"]
-    names = sorted(rs.keys())
-    matches = [k for k in names if k.split("_")[0] == str(base_build)]
-    ruleset_key = matches[0] if matches else names[-1]
-    g_rs = rs[ruleset_key]
-    raw_abil_name: dict[int, str] = {0: "None"}
-    for ab in g_rs["abilities"]:
-        nm = ab.get("name", "")
-        for aid in ab.get("api_ids", []):
-            if aid is not None and aid >= 0:
-                raw_abil_name[int(aid)] = nm
-    vocab_abil_name: dict[int, str] = {0: "None", 1: "Unknown"}
-    for raw_a, v_idx in vocab._abil.items():
-        vocab_abil_name[int(v_idx)] = raw_abil_name.get(int(raw_a), f"Abil_{raw_a}")
-    return raw_abil_name, vocab_abil_name

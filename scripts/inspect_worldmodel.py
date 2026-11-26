@@ -151,7 +151,14 @@ class InspectorHTTPHandler(BaseHTTPRequestHandler):
         if path == "/api/checkpoint":
             ckpt_p = body.get("ckpt") or body.get("l0_ckpt")
             if ckpt_p and os.path.exists(ckpt_p):
-                INSPECTOR.load_checkpoint(ckpt_p)
+                try:
+                    INSPECTOR.load_checkpoint(ckpt_p)
+                except ValueError as e:  # an incompatible checkpoint, refused
+                    self._send_json(
+                        {"error": str(e), "active_ckpt": INSPECTOR.active_ckpt},
+                        status=400,
+                    )
+                    return
             self._send_json({"active_ckpt": INSPECTOR.active_ckpt})
             return
 
@@ -188,7 +195,12 @@ def main():
         except Exception as e:
             print(f"Warning: could not auto-extract SC2 game icons ({e}); falling back to SVGs.", flush=True)
 
-    INSPECTOR = WorldModelInspector(ckpt=args.ckpt)
+    INSPECTOR = WorldModelInspector(ckpt="")
+    if args.ckpt and os.path.exists(args.ckpt):
+        try:
+            INSPECTOR.load_checkpoint(args.ckpt)
+        except ValueError as e:  # refused: start untrained rather than not at all
+            print(f"Warning: {e}; running an untrained model", flush=True)
     if INSPECTOR.catalog:
         gid0 = INSPECTOR.catalog[0]["gid"]
         INSPECTOR.inspect_frame(gid0, loop_t=2000, window_len=8)
