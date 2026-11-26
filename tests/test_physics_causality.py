@@ -251,6 +251,7 @@ def check_mode(tubelet):
         c["engaged_row"][0, t_anc, r] = r0
         c["parent_row"][0, t_anc, r] = r0
         c["ord_row"][0, t_anc, r, 0] = r0
+        c["addon_row"][0, t_anc, r] = r0
         a, u = enc(c)
         real = {k_: (clean[k_], a[k_]) for k_ in ("cells", "glob")}
         change = max((p - n).abs().max() for p, n in real.values())

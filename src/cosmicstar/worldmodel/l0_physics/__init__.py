@@ -22,7 +22,15 @@ from .heads import (
 )
 from .losses import DISCOUNT, POS_BOOST, POS_SCALE
 from .model import Physics, infer_physics_arch
-from .trunk import Block, GRID, N_CODES, N_UNIT_EDGES, PhysicsEncoder, Tower, pointer_pairs
+from .trunk import (
+    Block,
+    EDGE_TYPES,
+    GRID,
+    N_CODES,
+    PhysicsEncoder,
+    Tower,
+    pointer_pairs,
+)
 
 __all__ = [
     "ACTIVE_FLAG_BITS",
@@ -30,6 +38,7 @@ __all__ = [
     "BirthHead",
     "Block",
     "DISCOUNT",
+    "EDGE_TYPES",
     "EFF_MARGIN",
     "EffPersistHead",
     "EffSpawnHead",
@@ -44,7 +53,6 @@ __all__ = [
     "N_EFF_SPAWN_TYPES",
     "N_FLAGS",
     "N_PTRS",
-    "N_UNIT_EDGES",
     "PLY_PROBE_IDX",
     "POS_BOOST",
     "POS_SCALE",

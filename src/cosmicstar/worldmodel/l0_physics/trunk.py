@@ -16,7 +16,9 @@ from .encoders import ActionEncoder, EntityEncoder, I
 
 GRID = 16  # map anchor cells per side
 N_CODES = 5  # action-to-entity pair bias codes (see pointer_pairs)
-N_UNIT_EDGES = 6  # eng->tgt, tgt->eng, child->par, par->child, ord0->tgt, tgt->ord0
+# pointer edge types, each one row index per unit and frame (see _build_ctx); every
+# type has two directed bias rows per head: pointer -> partner, partner -> pointer
+EDGE_TYPES = ("engaged", "parent", "ord0_target", "addon")
 
 
 class Block(nn.Module):
@@ -45,8 +47,8 @@ class Block(nn.Module):
         self.space = Heads(d, heads, kv_heads, dh=dh)
         self.ff_space = FeedForward(d, ff)
         self.ent = Attend()
-        # unit-to-unit directed pointer edge biases in spatial attention
-        self.space_bias = nn.Parameter(torch.zeros(N_UNIT_EDGES, heads))
+        # directed pointer edge biases in spatial attention, two rows per edge type
+        self.space_bias = nn.Parameter(torch.zeros(2 * len(EDGE_TYPES), heads))
         self.nt, self.na, self.nat = (
             nn.LayerNorm(d),
             nn.LayerNorm(d),
@@ -79,9 +81,7 @@ class Block(nn.Module):
             k,
             v,
             c["valid"],
-            c["eng_tgt"],
-            c["par_tgt"],
-            c["ord_tgt"],
+            c["edges"],
             self.space_bias.to(q.dtype),
         )
         return x + self.space.out(a, c["ang"])
@@ -93,9 +93,7 @@ class Block(nn.Module):
             k,
             v,
             c["valid"],
-            c["eng_tgt"],
-            c["par_tgt"],
-            c["ord_tgt"],
+            c["edges"],
             self.space_bias.to(q.dtype),
         )
         return self._spatial_post(x, a, c["ang"])
@@ -221,10 +219,8 @@ class Block(nn.Module):
         B, F_ = c["B"], c["F"]
         fs = self.frames(F_, x.device)
         idx = (torch.arange(B, device=x.device)[:, None] * F_ + fs[None]).reshape(-1)
-        sub = {
-            k: c[k][idx]
-            for k in ("valid", "ang", "eng_tgt", "par_tgt", "ord_tgt")
-        }
+        sub = {k: c[k][idx] for k in ("valid", "ang")}
+        sub["edges"] = c["edges"][:, idx]
         y = self._spatial_and_ff(x[idx], sub)
         return x.index_copy(0, idx, y.to(x.dtype))
 
@@ -664,9 +660,7 @@ class PhysicsEncoder(nn.Module):
         pos,
         t_mask,
         loops,
-        eng_row,
-        par_row,
-        ord_row,
+        edge_rows,
         mask,
         act_mask_2k,
         act_xy,
@@ -674,7 +668,8 @@ class PhysicsEncoder(nn.Module):
         act_sel,
     ):
         """Precompute spatial/temporal RoPE cosines+sines, unit pointers and action pairs
-        for either frame space (F_, T) or tubelet space (M, T_tube)."""
+        for either frame space (F_, T) or tubelet space (M, T_tube). edge_rows: one
+        [B, F_, R] row index per EDGE_TYPES entry, in that order."""
         K = act_mask_2k.shape[-1]
         A = 2 * K
         t_ang = self.rope_t.angles(loops)
@@ -696,9 +691,7 @@ class PhysicsEncoder(nn.Module):
             F=F_,
             valid=valid,
             ang=ang,
-            eng_tgt=_unit_ptr(eng_row, mask, g0, T),
-            par_tgt=_unit_ptr(par_row, mask, g0, T),
-            ord_tgt=_unit_ptr(ord_row, mask, g0, T),
+            edges=torch.stack([_unit_ptr(r, mask, g0, T) for r in edge_rows]),
             t_place=(p_k, p_t),
             ang_a=cos_sin(self.rope.angles(act_xy.reshape(B * F_, A, 2))),
             act_mask=act_mask,
@@ -836,9 +829,12 @@ class PhysicsEncoder(nn.Module):
                 pos,
                 t_mask,
                 loops,
-                b["engaged_row"],
-                b["parent_row"],
-                b["ord_row"][..., 0],
+                (
+                    b["engaged_row"],
+                    b["parent_row"],
+                    b["ord_row"][..., 0],
+                    b["addon_row"],
+                ),
                 b["mask"],
                 b["act_mask"].view(B, F_, 2, K),
                 b["act_xy"],
@@ -1001,9 +997,12 @@ class PhysicsEncoder(nn.Module):
             pos_t,
             t_mask_t,
             loops[:, kf],
-            b["engaged_row"][:, kf],
-            b["parent_row"][:, kf],
-            b["ord_row"][:, kf, :, 0],
+            (
+                b["engaged_row"][:, kf],
+                b["parent_row"][:, kf],
+                b["ord_row"][:, kf, :, 0],
+                b["addon_row"][:, kf],
+            ),
             b["mask"][:, kf],
             am_t_2k,
             axy_t,

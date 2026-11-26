@@ -35,20 +35,21 @@ def attend_pairs(q, k, v, mask, n_u: int = 0, edges=None, bias=None):
     return torch.cat([r_u, r_b], dim=0)
 
 
-def _flex_spatial_raw(q, k, v, mask, eng_tgt, par_tgt, ord_tgt, bd):
-    """FlexAttention with detached `[6, H]` unit-pointer edge biases -> `(out, lse)`."""
-    b0, b1, b2, b3, b4, b5 = bd.unbind(0)
+def _flex_spatial_raw(q, k, v, mask, ptr, bd):
+    """FlexAttention with detached `[2P, H]` pointer edge biases -> `(out, lse)`.
+    ptr [P, B, T]: per edge type, each token's partner token or -1. Row 2i of bd adds
+    where the query points at the key, row 2i + 1 where the key points at the query."""
+    ptrs, rows = ptr.unbind(0), bd.unbind(0)
 
     def score_mod(score, b, hh, qi, ki):
         s = torch.where(mask[b, ki], score, -float("inf"))
-        add = (
-            torch.where(eng_tgt[b, qi] == ki, b0[hh], 0.0)
-            + torch.where(eng_tgt[b, ki] == qi, b1[hh], 0.0)
-            + torch.where(par_tgt[b, qi] == ki, b2[hh], 0.0)
-            + torch.where(par_tgt[b, ki] == qi, b3[hh], 0.0)
-            + torch.where(ord_tgt[b, qi] == ki, b4[hh], 0.0)
-            + torch.where(ord_tgt[b, ki] == qi, b5[hh], 0.0)
-        )
+        add = 0.0
+        for i, p in enumerate(ptrs):
+            add = (
+                add
+                + torch.where(p[b, qi] == ki, rows[2 * i][hh], 0.0)
+                + torch.where(p[b, ki] == qi, rows[2 * i + 1][hh], 0.0)
+            )
         return s + add.to(s.dtype)
 
     return flex_attention(
@@ -62,29 +63,26 @@ def _flex_spatial_raw(q, k, v, mask, eng_tgt, par_tgt, ord_tgt, bd):
 
 
 class _EdgeBiasGrad(torch.autograd.Function):
-    """Exact analytical gradient `dL/dbias` on `O(R)` pointer edges from LSE."""
+    """Exact analytical gradient `dL/dbias` on `O(P * T)` pointer edges from LSE."""
 
     @staticmethod
-    def forward(ctx, out, lse, q, k, v, mask, eng, par, ord0, bias):
-        ctx.save_for_backward(
-            out.detach(), lse, q, k, v, mask, eng, par, ord0, bias.detach()
-        )
+    def forward(ctx, out, lse, q, k, v, mask, ptr, bias):
+        ctx.save_for_backward(out.detach(), lse, q, k, v, mask, ptr, bias.detach())
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
-        out, lse, q, k, v, mask, eng, par, ord0, bd = ctx.saved_tensors
+        out, lse, q, k, v, mask, ptr, bd = ctx.saved_tensors
         D = (grad_out.float() * out.float()).sum(-1)
         scale = 1.0 / math.sqrt(q.shape[-1])
         rep = q.shape[1] // k.shape[1]
         gb = torch.zeros_like(bd, dtype=torch.float32)
-        ptrs = ((0, eng), (2, par), (4, ord0))
-        for k_idx, ptr in ptrs:
-            bi0, idx_a0 = torch.nonzero(ptr >= 0, as_tuple=True)
+        for e, pe in enumerate(ptr):
+            bi0, idx_a0 = torch.nonzero(pe >= 0, as_tuple=True)
             if not len(bi0):
                 continue
-            idx_b0 = ptr[bi0, idx_a0].long()
-            for rev, slot in ((False, k_idx), (True, k_idx + 1)):
+            idx_b0 = pe[bi0, idx_a0].long()
+            for rev, slot in ((False, 2 * e), (True, 2 * e + 1)):
                 qi, ki = (idx_b0, idx_a0) if rev else (idx_a0, idx_b0)
                 ok = mask[bi0, ki]
                 bi, q_i, k_i = bi0[ok], qi[ok], ki[ok]
@@ -95,29 +93,14 @@ class _EdgeBiasGrad(torch.autograd.Function):
                 if rep > 1:
                     ks = ks.repeat_interleave(rep, 1)
                     vs = vs.repeat_interleave(rep, 1)
+                # the pair's full score: every edge type's bias on it, both directions
                 s = (q[bi, :, q_i].float() * ks).sum(-1) * scale
-                for kk, pp in ptrs:
-                    s = s + (pp[bi, q_i] == k_i)[:, None].float() * bd[kk].float()[None]
-                    s = (
-                        s
-                        + (pp[bi, k_i] == q_i)[:, None].float()
-                        * bd[kk + 1].float()[None]
-                    )
+                s = s + (ptr[:, bi, q_i] == k_i).T.float() @ bd[0::2].float()
+                s = s + (ptr[:, bi, k_i] == q_i).T.float() @ bd[1::2].float()
                 p = torch.exp(s - lse[bi, :, q_i].float())
                 dov = (grad_out[bi, :, q_i].float() * vs).sum(-1)
                 gb[slot] = (p * (dov - D[bi, :, q_i])).sum(0)
-        return (
-            grad_out,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            gb.to(bd.dtype),
-        )
+        return grad_out, None, None, None, None, None, None, gb.to(bd.dtype)
 
 
 class FlexSpatial(nn.Module):
@@ -127,26 +110,25 @@ class FlexSpatial(nn.Module):
         super().__init__()
         self.is_compiled = False
 
-    def forward(self, q, k, v, mask, eng_tgt, par_tgt, ord_tgt, bd):
-        return _flex_spatial_raw(q, k, v, mask, eng_tgt, par_tgt, ord_tgt, bd)
+    def forward(self, q, k, v, mask, ptr, bd):
+        return _flex_spatial_raw(q, k, v, mask, ptr, bd)
 
 
-def attend_spatial(
-    q, k, v, mask, eng_tgt, par_tgt, ord_tgt, bias, flex_mod: FlexSpatial | None = None
-):
-    """Spatial self-attention with directed `[6, H]` unit-pointer edge biases."""
+def attend_spatial(q, k, v, mask, ptr, bias, flex_mod: FlexSpatial | None = None):
+    """Spatial self-attention with directed pointer edge biases: ptr [P, B, T] (token
+    index or -1), bias [2P, H]."""
     compiled_flex = flex_mod is not None and flex_mod.is_compiled
     if not q.is_cuda or (not compiled_flex and not torch.is_grad_enabled()):
         B, H, T, _ = q.shape
         am = torch.zeros(B, H, T, T, dtype=q.dtype, device=q.device)
         sb = bias.to(q.dtype)
-        for k_idx, ptr in ((0, eng_tgt), (2, par_tgt), (4, ord_tgt)):
-            has = ptr >= 0
-            idx_f = ptr.clamp(min=0).long()[:, None, :, None].expand(B, H, T, 1)
-            w_f = has[:, None, :, None].to(q.dtype) * sb[k_idx][None, :, None, None]
+        for e, pe in enumerate(ptr):
+            has = pe >= 0
+            idx_f = pe.clamp(min=0).long()[:, None, :, None].expand(B, H, T, 1)
+            w_f = has[:, None, :, None].to(q.dtype) * sb[2 * e][None, :, None, None]
             am = am.scatter_add(3, idx_f, w_f)
-            idx_r = ptr.clamp(min=0).long()[:, None, None, :].expand(B, H, 1, T)
-            w_r = has[:, None, None, :].to(q.dtype) * sb[k_idx + 1][None, :, None, None]
+            idx_r = pe.clamp(min=0).long()[:, None, None, :].expand(B, H, 1, T)
+            w_r = has[:, None, None, :].to(q.dtype) * sb[2 * e + 1][None, :, None, None]
             am = am.scatter_add(2, idx_r, w_r)
         am = am.masked_fill(~mask[:, None, None], -float("inf"))
         return F.scaled_dot_product_attention(
@@ -154,34 +136,23 @@ def attend_spatial(
         )
 
     fn = flex_mod if flex_mod is not None else _flex_spatial_raw
-    out, lse = fn(q, k, v, mask, eng_tgt, par_tgt, ord_tgt, bias.detach())
+    out, lse = fn(q, k, v, mask, ptr, bias.detach())
     if torch.is_grad_enabled() and bias.requires_grad:
         out = _EdgeBiasGrad.apply(
-            out,
-            lse.detach(),
-            q.detach(),
-            k.detach(),
-            v.detach(),
-            mask,
-            eng_tgt,
-            par_tgt,
-            ord_tgt,
-            bias,
+            out, lse.detach(), q.detach(), k.detach(), v.detach(), mask, ptr, bias
         )
     return out
 
 
 class Attend(nn.Module):
-    """Spatial softmax over allowed keys with unit-pointer edge biases."""
+    """Spatial softmax over allowed keys with pointer edge biases."""
 
     def __init__(self):
         super().__init__()
         self.flex = FlexSpatial()
 
-    def forward(self, q, k, v, mask, eng_tgt, par_tgt, ord_tgt, bias):
-        return attend_spatial(
-            q, k, v, mask, eng_tgt, par_tgt, ord_tgt, bias, flex_mod=self.flex
-        )
+    def forward(self, q, k, v, mask, ptr, bias):
+        return attend_spatial(q, k, v, mask, ptr, bias, flex_mod=self.flex)
 
 
 class PairAttend(nn.Module):
