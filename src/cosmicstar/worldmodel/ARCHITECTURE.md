@@ -8,7 +8,7 @@ All code under `src/cosmicstar/worldmodel/` follows an acyclic dependency hierar
   - `paths.py`: canonical dataset, asset, and checkpoint locations (`resolve_vocab_path`).
   - `constants.py`: SC2 engine capacities and player-common keys (`PC_KEYS`).
   - `vocab.py`: discrete concept vocabulary (`Vocab`).
-  - `tables.py`: unit & ability metadata catalogs and casualty/cancellation cost tables (`load_unit_metadata`, `load_ability_name_maps`, `EXCLUDE_FROM_CASUALTIES`, `ZERG_BUILD_COSTS`).
+  - `tables.py`: unit & ability metadata catalogs and casualty/cancellation cost tables (`load_unit_metadata`, `EXCLUDE_FROM_CASUALTIES`, `ZERG_BUILD_COSTS`).
   - `runtime.py`: deterministic Torch/Inductor/TF32 environment configuration, `_orig_mod` `state_dict` cleaning, atomic checkpoint saving, and host-RAM watchdog.
 - **`nn/`** *(depends only on PyTorch)*:
   - `layers.py`: `mlp`, SwiGLU `FeedForward`, `CellNorm`, `ResBlock`, `MapFourier`, `MapDecoder`.
