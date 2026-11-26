@@ -38,7 +38,7 @@ WORKER_TYPES = (45, 84, 104)  # SCV, probe, drone
 GAS_GAP_LOOPS = 64  # longest out-of-sight gas harvest gap bridged (~2.9 s)
 
 N_BUFF_IDS = 512
-N_RAW_ABILITY_IDS = 4096
+N_RAW_ABILITY_IDS = 4160  # raw ability ids reach 4137 (5.0.14/5.0.15); a multiple of 64
 N_EFFECT_IDS = 64
 EFF_WAVES = 6  # wavelengths from 4 to 1024 game loops for effect age Fourier features
 C_GROUPS = 11  # control groups 0..9 + active selection (10)

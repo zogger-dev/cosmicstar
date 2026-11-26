@@ -31,6 +31,7 @@ import numpy as np
 
 from . import arrow_state, command_join, statefile
 from .action_tokens import GameActions
+from .ruleset_ids import RulesetIds
 from ..core.constants import (
     C_GROUPS,
     GAS_GAP_LOOPS,
@@ -77,6 +78,16 @@ C_LIVE, C_STATIC = (
 MAX_ROWS = 4096
 SNAPSHOT = 2  # u_display
 _RULESET_IDS: dict[str, int] | None = None
+_IDS: RulesetIds | None = None
+
+
+def rule_ids() -> RulesetIds:
+    """The process's one RulesetIds (rules dumps, link tables, autocast defaults),
+    shared by every game."""
+    global _IDS
+    if _IDS is None:
+        _IDS = RulesetIds()
+    return _IDS
 
 
 def ruleset_id_of(ruleset_name: str, rulesets_path: str = RULESETS_PATH) -> int:
@@ -294,6 +305,8 @@ class Game:
         self._eff_age = {}  # view -> effect_ages, made when first read
         d = self.rest[1]
         self.meta = json.loads(str(d["meta"]))
+        self.ruleset = self.meta["ruleset"]
+        self.upgrades = self._upgrade_events()
         W, H = self.W, self.H = self.meta["map_size"]
         x0, y0, x1, y1 = self.playable = self.meta["playable"]
         self.center = np.array([(x0 + x1) / 2, (y0 + y1) / 2], np.float32)
@@ -319,6 +332,7 @@ class Game:
         self.acts = None
         self.recip: dict = {}
         self.autocast: dict = {}
+        self.family: dict = {}  # ability family of a link name (ActionVocab)
         # any view's unit id -> a flat index over all rows: tags are the same in every
         # view, so a pointer reaches a row in another view, and a neutral's tags all
         # reach its one row
@@ -339,6 +353,24 @@ class Game:
             s: np.array([tag_flat.get(int(t), -1) for t in tags[s].tolist()], np.int64)
             for s in VIEWS
         }
+
+    def _upgrade_events(self):
+        """The tracker's upgrade completions, both players (the same in both views):
+        loops, player index 0/1, raw upgrade ids, in loop order."""
+        d = self.rest[1]
+        names = {
+            u["name"]: u["upgrade_id"]
+            for u in rule_ids().rules(self.ruleset)["upgrades"]
+        }
+        unknown = sorted(set(d["up_name"].tolist()) - set(names))
+        if unknown:
+            raise KeyError(f"{self.base}: upgrades not in {self.ruleset}: {unknown}")
+        o = np.argsort(d["up_loop"], kind="stable")
+        return (
+            d["up_loop"][o].astype(np.int64),
+            d["up_player"][o].astype(np.int64) - 1,
+            np.array([names[n] for n in d["up_name"][o].tolist()], np.int64),
+        )
 
     def _cell_index(self):
         """(y, x) real cell of each of the PATCH x PATCH samples of each map token:
@@ -471,36 +503,74 @@ class Game:
         out["ply_num"] = self._players(t0, L, swap, step=step)
         out["actions"] = self._actions(t0, L, row_of, swap, step=step)
         out["effects"] = self._effects(t0, L, swap, step=step)
-        out["autocast"] = self._autocast(t0, L, step=step)
-        out["ruleset_id"] = np.int64(ruleset_id_of(self.meta.get("ruleset", "")))
+        out["autocast"] = self._autocast(out, t0, L, step=step)
+        out["upgrades"] = self._upgrades(t0, L, swap, step=step)
+        out["ruleset_id"] = np.int64(ruleset_id_of(self.ruleset))
         return out
 
-    def _autocast(self, t0, L, step=1):
-        """Each row's remembered autocast toggles per frame: [(frame, row, family,
-        button, on)]. A toggle at loop l first shows in the frame after l's, like any
-        other action's effect. A unit never toggled has no entry: its default isn't
-        known.
+    def _autocast(self, out, t0, L, step=1):
+        """The abilities each row has on autocast per frame: [(frame, row, raw ability
+        id, family, button)]. A row starts from its type's defaults in the ruleset's
+        game data, per frame since types change on morph; a toggle sets one ability of
+        a unit from the frame after its loop's on, like any other action's effect, and
+        holds whatever the unit's type. Family and button serve the old encoder.
         """
-        t_end = t0 + (L - 1) * step
-        out = []
+        defaults = rule_ids().defaults(self.ruleset)
+        mask, ty = out["mask"], out["type"]
+        parts = []
+        for t in np.unique(ty[mask]).tolist():
+            f, r = np.nonzero(mask & (ty == t))
+            parts += [
+                np.stack([f, r, np.full_like(f, a)], 1) for a in defaults.get(t, ())
+            ]
+        toggles = {}  # (row, ability) -> [(first frame, on)], in loop order
         for s, events in self.autocast.items():
-            state = {}
-            for loop, on, fam, but, units in events:
-                if loop >= t_end + 2:
-                    break
+            for loop, on, abil, units in events:
                 f0 = max(0, (loop - t0 + step - 1) // step)
+                if f0 >= L:
+                    break
                 rows = self._row_of_id(s, units)
                 for r_ in rows[rows >= 0].tolist():
-                    key = (r_, fam, but)
-                    if key in state:
-                        out.append((state[key][0], f0, r_, fam, but, state[key][1]))
-                    state[key] = (f0, on)
-            for (r_, fam, but), (f0, on) in state.items():
-                out.append((f0, L, r_, fam, but, on))
-        rows = []
-        for a, b, r_, fam, but, on in out:
-            rows += [(f, r_, fam, but, int(on)) for f in range(a, min(b, L))]
-        return np.array(rows, np.int64).reshape(-1, 5)
+                    toggles.setdefault((r_, abil), []).append((f0, on))
+        on_ = np.concatenate(parts) if parts else np.zeros((0, 3), np.int64)
+        for (r_, abil), ts in toggles.items():
+            hit = (on_[:, 1] == r_) & (on_[:, 2] == abil) & (on_[:, 0] >= ts[0][0])
+            f = np.concatenate(
+                [np.zeros(0, np.int64)]
+                + [
+                    np.arange(fa, fb)
+                    for (fa, on), (fb, _) in zip(ts, ts[1:] + [(L, None)])
+                    if on
+                ]
+            )
+            f = f[mask[f, r_]]
+            on_ = np.concatenate(
+                [
+                    on_[~hit],
+                    np.stack([f, np.full_like(f, r_), np.full_like(f, abil)], 1),
+                ]
+            )
+        on_ = on_[np.lexsort((on_[:, 2], on_[:, 1], on_[:, 0]))].astype(np.int64)
+        table = rule_ids().abilities(self.ruleset)
+        uq, inv = np.unique(on_[:, 2], return_inverse=True)
+        fam_but = np.array(
+            [
+                (self.family.get(table[a]["link_name"], 1), table[a]["link_index"] + 1)
+                for a in uq.tolist()
+            ],
+            np.int64,
+        ).reshape(-1, 2)
+        return np.concatenate([on_, fam_but[inv.reshape(-1)]], 1)
+
+    def _upgrades(self, t0, L, swap, step=1):
+        """Each player's completed upgrades per frame: [(frame, player index, raw
+        upgrade id)]. Complete from the frame whose loop is the completion's on."""
+        loop, player, uid = self.upgrades
+        n = np.searchsorted(loop, t0 + 1 + np.arange(L) * step, side="right")
+        f = np.repeat(np.arange(L), n)
+        i = np.arange(len(f)) - np.repeat(np.cumsum(n) - n, n)
+        p = player[i]
+        return np.stack([f, 1 - p if swap else p, uid[i]], 1).astype(np.int64)
 
     def _effects(self, t0, L, swap, step=1):
         """Both player views' effects, side by side with no merging, since each view has
@@ -663,9 +733,8 @@ class Game:
                         (s, int(u)) for u in cu[cs[c] : cs[c + 1]].tolist()
                     )
         # autocast: the observation never shows it, so each toggle's state is remembered
-        # per unit: (loop, on, family, button, unit ids) per view
-        table = avocab.ruleset_table(self.meta)
-        links = {int(k): v for k, v in table["links"].items()}
+        # per unit: (loop, on, raw ability id, unit ids) per view
+        self.family = avocab.family
         self.autocast = {}
         for s in (1, 2):
             d = self.rest[s]
@@ -673,13 +742,13 @@ class Game:
             if "ac_loop" in d.files:
                 st = np.append(d["ac_start"], len(d["ac_unit"]))
                 for i in range(len(d["ac_loop"])):
-                    fam = avocab.family.get(links.get(int(d["ac_link"][i])), 1)
                     ev.append(
                         (
                             int(d["ac_loop"][i]),
                             bool(d["ac_on"][i]),
-                            fam,
-                            int(d["ac_cmd"][i]) + 1,
+                            rule_ids().raw_ability(
+                                self.ruleset, int(d["ac_link"][i]), int(d["ac_cmd"][i])
+                            ),
                             d["ac_unit"][st[i] : st[i + 1]].astype(np.int64),
                         )
                     )
@@ -788,6 +857,7 @@ class Game:
         src = np.nonzero(inw)[0][ok]
         _set(out, u, src, fo, ro, self)
         out["engaged_row"][fo, ro] = self._row_of_id(s, u["u_engaged"][src])
+        out["addon_row"][fo, ro] = self._row_of_id(s, u["u_add_on"][src])
         off, bags = 0, []
         for (keep, l), x in zip(Ls, U):
             idx = np.nonzero(keep)[0]
@@ -905,7 +975,8 @@ class Game:
 
     def _bags(self, out, bags, src, fo, ro, s):
         """Orders, production, buffs and rally points of the window's rows, as flat
-        lists: (frame, row, ...)."""
+        lists: (frame, row, ...). An order's or rally's target becomes its row, plus
+        whether it targets a unit at all, row or not."""
         pos = np.full(sum(len(b[1]) for b in bags), -1, np.int64)
         pos[src] = np.arange(len(src))
         for off, idx, l in bags:
@@ -932,16 +1003,17 @@ class Game:
                 rep = np.repeat(which, n)
                 seq = np.concatenate([np.arange(c) for c in n])
                 st = [v[it].astype(np.float32) for v in vals]
-                if name == "ord":  # order targets as rows
-                    st[3] = self._row_of_id(s, vals[3][it]).astype(np.float32)
-                elif name == "rally":
-                    st[2] = self._row_of_id(s, vals[2][it]).astype(np.float32)
+                if name in ("ord", "rally"):  # targets as rows, and whether it has one
+                    k = arrs.index(f"{name}_target")
+                    st[k] = self._row_of_id(s, vals[k][it]).astype(np.float32)
+                    st.append((vals[k][it] >= 0).astype(np.float32))
                 out[f"{name}_where"].append(np.stack([fo[rep], ro[rep], seq], 1))
                 out[f"{name}_vals"].append(np.stack(st, 1))
 
     def _contained(self, out, s, t0, L, row_of, u, bags, step=1):
         """Rows missing from their frame: passengers from their transport's list, gas
-        workers from the order they vanished under."""
+        workers from the order they vanished under. A passenger's cargo_slot is 1 + its
+        place in the list, which is load order (unloads take the front)."""
         order = np.lexsort((u["frame"], u["u_id"]))
         ids, fr = u["u_id"][order], u["frame"][order]
         cut = np.nonzero(np.diff(ids) == 0)[0]
@@ -1012,6 +1084,7 @@ class Game:
                         vty[it],
                     )
                     out["num"][f, r_, 0] = float(vhp[it])
+                    out["cargo_slot"][f, r_] = it - offsets[i] + 1
 
     def _order_target(self, bags, row):
         for off, idx, l in bags:
@@ -1055,6 +1128,8 @@ class Game:
                 "groups",
                 "id",
                 "engaged_row",
+                "addon_row",
+                "cargo_slot",
             ):
                 if key in out:
                     out[key][d0:, r_] = out[key][f0, r_]
@@ -1193,6 +1268,8 @@ def _blank(L, R):
         groups=np.zeros((L, R, C_GROUPS), np.int8),
     )
     out["engaged_row"] = np.full((L, R), -1, np.int32)
+    out["addon_row"] = np.full((L, R), -1, np.int32)
+    out["cargo_slot"] = np.zeros((L, R), np.int16)
     for k in ("ord", "prod", "buff", "rally", "ab"):
         out[f"{k}_where"], out[f"{k}_vals"] = [], []
     return out
@@ -1250,7 +1327,8 @@ def _set(out, u, src, fo, ro, game):
 
 
 QUEUE, PROD = 8, 8  # order and production slots with targets (physics.RowHead)
-N_CARGO = 16  # 1..N_CARGO: deterministic passenger slot inside a container, 0: outside
+ORD_SLOTS = 9  # order and rally slot embeddings: 0..7, then one for 8 and later
+N_CARGO = 16  # 1..N_CARGO: a passenger's place in its transport's list, 0: none
 
 
 def effect_ages(d, near=1.5):
@@ -1299,6 +1377,35 @@ def effect_ages(d, near=1.5):
     return age
 
 
+def _raw_abilities(a):
+    """Raw engine ability ids, checked against the reference table's rows."""
+    a = a.astype(np.int64)
+    assert ((a >= 0) & (a < N_RAW_ABILITY_IDS)).all(), (
+        f"ability ids {a.min(initial=0)}..{a.max(initial=0)} outside"
+        f" 0..{N_RAW_ABILITY_IDS - 1}"
+    )
+    return a
+
+
+def _token_xy(out, bb, wh, point, trow, point_first):
+    """[n, 2] absolute map places of order or rally tokens at (bb, frame, row) = (bb,
+    wh[:, 0], wh[:, 1]): the point, or the target row's place where that row is in the
+    frame (`point_first` says which wins), else the issuing row's place."""
+    f, r = wh[:, 0], wh[:, 1]
+    x, y, m = (out[k].numpy() for k in ("x", "y", "mask"))
+    xy = np.stack([x[bb, f, r], y[bb, f, r]], 1)
+    t = trow.astype(np.int64)
+    tin = t >= 0
+    tin[tin] = m[bb[tin], f[tin], t[tin]]
+    txy = np.stack([x[bb[tin], f[tin], t[tin]], y[bb[tin], f[tin], t[tin]]], 1)
+    pt = np.isfinite(point).all(1)
+    if point_first:
+        xy[tin], xy[pt] = txy, point[pt]
+    else:
+        xy[pt], xy[tin] = point[pt], txy
+    return xy.astype(np.float32)
+
+
 def collate(windows, vocab, rng=None, drop_dense_slots=False):
     """Windows of the same length -> one batch of tensors: grids [B, F, R, ...], lists
     flat by (B * F + f) * R + r."""
@@ -1313,33 +1420,26 @@ def collate(windows, vocab, rng=None, drop_dense_slots=False):
         "inside",
         "parent_row",
         "engaged_row",
+        "addon_row",
         "type",
         "x",
         "y",
         "num",
         "groups",
+        "cargo_slot",
     ):
         a0 = windows[0][k]
-        fill = True if k == "alive" else -1 if k in ("parent_row", "engaged_row") else 0
+        fill = (
+            True
+            if k == "alive"
+            else -1 if k in ("parent_row", "engaged_row", "addon_row") else 0
+        )
         buf = np.full((B, F_, R) + a0.shape[2:], fill, a0.dtype)
         for b, w in enumerate(windows):
             buf[b, :, : w[k].shape[1]] = w[k]
         out[k] = torch.from_numpy(buf)
-    par = out["parent_row"].numpy()
-    msk = out["mask"].numpy()
-    cslot = np.zeros((B, F_, R), np.int64)
-    pb, pf, pr = np.nonzero(msk & (par >= 0))
-    if len(pb):
-        keys = (pb * F_ + pf) * R + par[pb, pf, pr]
-        order = np.argsort(keys, kind="stable")
-        sk = keys[order]
-        run_start = np.maximum.accumulate(
-            np.where(np.r_[True, sk[1:] != sk[:-1]], np.arange(len(sk)), 0)
-        )
-        cslot[pb[order], pf[order], pr[order]] = np.minimum(
-            np.arange(len(sk)) - run_start + 1, N_CARGO
-        )
-    out["cargo_slot"] = torch.from_numpy(cslot)
+    out["addon_row"] = out["addon_row"].long()
+    out["cargo_slot"] = out["cargo_slot"].long().clamp(max=N_CARGO)
     out["rtype"] = out["type"].long()
     out["type"] = torch.from_numpy(
         vocab.unit_index(out["rtype"].numpy()).astype(np.int64)
@@ -1409,7 +1509,7 @@ def collate(windows, vocab, rng=None, drop_dense_slots=False):
         else (
             np.zeros(0, np.int64),
             np.zeros((0, 3), np.int64),
-            np.zeros((0, 5), np.float32),
+            np.zeros((0, 6), np.float32),  # as wide as any bag's values
         )
     )
     bh = lambda at: at // (F_ * R)
@@ -1455,6 +1555,19 @@ def collate(windows, vocab, rng=None, drop_dense_slots=False):
     out["ord_trow"] = torch.from_numpy(
         v[:, 3].astype(np.int64) if len(v) else np.zeros(0, np.int64)
     )  # the target's row in this window, -1: none
+    # order tokens: raw ability for E_abil, work left (bfloat16 resolves progress near 1
+    # poorly), whether it targets a unit at all, and an absolute place for RoPE
+    out["ord_abil_raw"] = torch.from_numpy(_raw_abilities(v[:, 0]))
+    out["ord_slot9"] = torch.from_numpy(
+        np.minimum(wh[:, 2], ORD_SLOTS - 1).astype(np.int64)
+    )
+    out["ord_left"] = torch.from_numpy(
+        (1 - np.nan_to_num(v[:, 4], nan=0)).astype(np.float32)
+    )
+    out["ord_has_tgt"] = torch.from_numpy(v[:, 5] > 0)
+    out["ord_xy"] = torch.from_numpy(
+        _token_xy(out, bh(at), wh, v[:, 1:3], v[:, 3], point_first=True)
+    )
     at, wh, v = cat("prod")
     ab = (
         vocab.ability_index(v[:, 0].astype(np.int64)).astype(np.int64)
@@ -1515,14 +1628,19 @@ def collate(windows, vocab, rng=None, drop_dense_slots=False):
     out["rally_first"], out["ord_row"] = torch.from_numpy(rally), torch.from_numpy(
         ord_row
     )
-    at, wh, v = cat("ab")
-    out["ab_at"], out["ab_id"] = torch.from_numpy(
-        at.astype(np.int64)
-    ), torch.from_numpy(
-        np.clip(v[:, 0], 0, N_RAW_ABILITY_IDS - 1).astype(np.int64)
-        if len(v)
-        else np.zeros(0, np.int64)
+    # rally tokens: slot, the target's row (-1: none), and a place for RoPE: the target
+    # while it is in the frame, else the point
+    out["rally_slot"] = torch.from_numpy(
+        np.minimum(wh[:, 2], ORD_SLOTS - 1).astype(np.int64)
     )
+    out["rally_trow"] = torch.from_numpy(v[:, 2].astype(np.int64))
+    out["rally_has_tgt"] = torch.from_numpy(v[:, 3] > 0)
+    out["rally_xy"] = torch.from_numpy(
+        _token_xy(out, bh(at), wh, v[:, 0:2], v[:, 2], point_first=False)
+    )
+    at, wh, v = cat("ab")
+    out["ab_at"] = torch.from_numpy(at.astype(np.int64))
+    out["ab_id"] = torch.from_numpy(_raw_abilities(v[:, 0]))  # unclipped raw ids
     if not drop_dense_slots:
         out["slot_abil"], out["slot_reg"] = torch.from_numpy(
             slot_abil
@@ -1532,7 +1650,7 @@ def collate(windows, vocab, rng=None, drop_dense_slots=False):
     eng_ch = eng_np[:, 1:] != eng_np[:, :-1]
     ab_hash = np.zeros(B * F_ * R, np.uint64)
     if len(at):
-        ab_vals = np.clip(v[:, 0], 0, N_RAW_ABILITY_IDS - 1).astype(np.uint64) + 1
+        ab_vals = out["ab_id"].numpy().astype(np.uint64) + 1
         ab_mix = (ab_vals * np.uint64(0x9E3779B97F4A7C15)) ^ (
             ab_vals * np.uint64(0xBF58476D1CE4E5B9)
         )
@@ -1631,9 +1749,18 @@ def collate(windows, vocab, rng=None, drop_dense_slots=False):
         for b, w in enumerate(windows)
     ]
     av = np.concatenate([w["autocast"] for w in windows])
-    out["auto_at"], out["auto_fam"], out["auto_but"], out["auto_on"] = torch.from_numpy(
-        np.concatenate(au).astype(np.int64)
-    ), *(torch.from_numpy(av[:, k]) for k in (2, 3, 4))
+    out["auto_at"] = torch.from_numpy(np.concatenate(au).astype(np.int64))
+    out["auto_abil"] = torch.from_numpy(_raw_abilities(av[:, 2]))
+    out["auto_fam"], out["auto_but"] = (torch.from_numpy(av[:, k]) for k in (3, 4))
+    out["auto_on"] = torch.ones(len(av), dtype=torch.int64)  # the list holds the on set
+    # completed upgrades: (b * F + f), player index, raw id
+    up = np.concatenate(
+        [np.zeros((0, 3), np.int64)]
+        + [w["upgrades"] + [b * F_, 0, 0] for b, w in enumerate(windows)]
+    )
+    out["upg_at"], out["upg_player"], out["upg_id"] = (
+        torch.from_numpy(up[:, k].copy()) for k in range(3)
+    )
     # effects, per frame: tokens, and the map tokens each covers in the next frame
     X = max(
         1,

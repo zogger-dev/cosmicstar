@@ -26,9 +26,13 @@ def map_of(base: str) -> str:
     return os.path.basename(os.path.dirname(base))
 
 
+def _meta(base: str) -> dict:
+    return json.loads(str(statefile.load(f"{base}.p1.cst")["meta"]))
+
+
 def patch_of(base: str) -> str | None:
     """Return a game's SC2 version string (e.g. `'5.0.14'`) from its `.p1.cst` metadata."""
-    return json.loads(str(statefile.load(f"{base}.p1.cst")["meta"])).get("game_version")
+    return _meta(base).get("game_version")
 
 
 def of_patch(bases: dict[str, str], patch: str) -> dict[str, str]:
@@ -37,7 +41,9 @@ def of_patch(bases: dict[str, str], patch: str) -> dict[str, str]:
 
 
 class Games:
-    """Thread-safe LRU pool of open `game_store.Game` instances."""
+    """Thread-safe LRU pool of open `game_store.Game` instances. The games' rulesets
+    must share one raw id space (the reference tables are indexed by raw id): checked
+    here, so a mixed set fails before it trains."""
 
     def __init__(
         self,
@@ -58,6 +64,9 @@ class Games:
             collections.OrderedDict()
         )
         self.lock = threading.Lock()
+        game_store.rule_ids().check_id_space(
+            {_meta(b)["ruleset"] for b in bases.values()}
+        )
 
     def get(self, gid: str) -> game_store.Game:
         with self.lock:
