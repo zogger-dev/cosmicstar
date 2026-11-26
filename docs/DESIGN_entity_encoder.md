@@ -1,6 +1,6 @@
 # Entity encoder redesign: design draft (2026-11-25)
 
-Status: being built (2026-11-26); see "Build decisions". Replaces `UnitEncoder` and the order part of the L0 trunk's
+Status: built (2026-11-26, bb7166c … a4cd5c0), untrained; see "What was built". Replaces `UnitEncoder` and the order part of the L0 trunk's
 inputs (`l0_physics/encoders.py`, `trunk.py`). Sizes, the remaining unit inputs and
 the other token types are still open (see the end).
 
@@ -256,8 +256,10 @@ What the engine reports (30–250 games, own units, 2026-11-25):
   Everything else with a rally has exactly 1: town halls, production structures, eggs and
   cocoons, Bunker, Nydus, and a few Zealots, Stalkers, Archons and High Templar (probably
   warp-ins and merges, not checked).
-- A mean of 0.7 rally points per frame per view, p99 12, max 47; half target a unit (mostly
-  mineral patches for worker rallies), half a point.
+- Decoded through the rebuilt index (5.0.14, 740 games): a mean of 6.9 rally points per frame
+  per view, p50 5, p99 25, max 77; orders mean 66.3, p99 193, max 710. (An earlier figure of
+  0.7 came from raw delta-encoded reads.) Half the rallies target a unit (mostly mineral
+  patches for worker rallies), half a point.
 - Eggs inherit the Hatchery's rally when a larva morphs.
 - **Queued rallies are chained but not reported.** A queued right-click on an egg keeps the
   egg's one reported rally unchanged, yet the hatched unit comes out with both points as move
@@ -353,6 +355,48 @@ Settled with the user before building; they override the sections above where th
 Autocast defaults come from the season balance mod in the Battle.net cache (for 5.0.14
 `fe419789`), merged over core..void, reading both `Flags AutoCast/AutoCastOn` and the
 `InfoArray` `AutoBuild/AutoBuildOn` form (Carrier and Brood Lord hangars).
+
+## What was built (2026-11-26)
+
+Commits: bb7166c (index owner fix, order/rally counts), 88a7c75 (autocast defaults,
+`RulesetIds`), b182448 (loader fields), fc2a294 (stacked pointer edges), a51ee45 (unit
+encoder, order/rally/upgrade tokens), 3810890 (heads, losses, inspector, tests), a4cd5c0.
+
+- **Index.** `build_index` read delta-encoded `u_owner`, so 567,596 of 578,435 own units in
+  5.0.14 had a last frame up to 63 frames early (0.77% of own unit-frames left out of windows).
+  All 932 games_v3 indexes are rebuilt; they now carry per-frame `nord`/`nrally` counts, and
+  the `--tokens` budget adds the per-window peak of both views' orders plus rallies. Upgrade
+  tokens and padding of each set to 16 are not budgeted (about 30–60 tokens a window).
+- **Autocast defaults** come from `scripts/pipeline/build_autocast_defaults.py`, which layers
+  every mod in the ruleset's dependency list from the Battle.net cache and cross-checks against
+  `allow_autocast`. Two rulesets whose season mod is not cached (95299_7d65b914,
+  95299_d9ca6f6d; not in games_v3) are skipped and raise if used. Toggles are converted with
+  `RulesetIds.raw_ability` and apply to every unit in the selection, as before.
+- **Table sizes:** abilities 4160, units 2048, upgrades 320; the loader range-checks all three.
+- **Unit encoder:** cargo_slot is a one-hot over slots 1–16 (0 = all zeros); the terrain
+  patch keeps its own MLP, added before stage 1; stage 1 is mlp(128+64+64 → 128), the pools
+  are 4 heads × 32, stage 2 mlp(128+128+1+128+1 → 128). No biases inside per-item sums; gate
+  bias starts at +3 per head; each token type has its own owner-bits Linear.
+- **Upgrade tokens** are spatial-only (t_mask 0), like orders and rallies, rebuilt each anchor.
+- **Edges:** `EDGE_TYPES` = engaged, parent, ord0_target, addon, then the order and rally
+  types (9 in all, 18 bias rows). The old unit-level ord0 → target edge is gone; the order
+  token's own target edge replaces it.
+- **Inspector:** refuses old checkpoints (61 encoder tensors); the CLI warns and runs an
+  untrained model. Production cards show only Train/Research/AddOns/UpgradeTo/Morph abilities
+  (display only); research names now come from the tracker upgrade names.
+- **`data/` in `.gitignore`** also matched `src/cosmicstar/worldmodel/data/`; `splits.py`,
+  `data/__init__.py` and `ruleset_ids.py` were never committed before and are now force-added.
+
+Measured (20 windows of 5.0.14, 224 frames, tubelet 4): trunk T per tubelet 585 → 739 mean,
+844 → 1132 max. Per anchor frame: orders mean 108 (max 251), rallies 11, upgrades 3.7 (max 18).
+Order slots seen go only to 3. Default run config, compiled: no OOM, 1.7–2.1 s a pass (about
+5.7 s an update vs 5.06), 19.5 GB allocated, 22.3 GB reserved, 25–26 GB host RAM; about 5.25
+windows a pass vs 5.86. Causality test clean at tubelet 4 and 1; ZvZ/PvP/TvT gradient audit
+finite.
+
+Known gaps: passengers inside a transport for the whole window have no row and so no token
+(about half of passenger entries in one sample); add-ons under construction have no add-on
+link; no test perturbs an upgrade token at an anchor (the test game has none).
 
 ## Checks before building
 
