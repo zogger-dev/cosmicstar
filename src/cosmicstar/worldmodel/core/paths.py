@@ -16,6 +16,7 @@ RULESETS_PATH = "data/worldmodel/rulesets.json"
 RULES_DIR = "data/worldmodel/rules"
 BALANCE_DIR = "data/worldmodel/balance"
 ABILITY_LINKS_PATH = "data/worldmodel/ability_links.json"
+AUTOCAST_DEFAULTS_PATH = "data/worldmodel/autocast_defaults.json"
 GAMEDATA_DIR = "data/worldmodel/gamedata"
 ASSETS_DIR = "data/worldmodel/assets"
 
