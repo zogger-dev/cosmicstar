@@ -1,6 +1,6 @@
 # Entity encoder redesign: design draft (2026-11-25)
 
-Status: being built (2026-11-26); see \"Build decisions\". Replaces `UnitEncoder` and the order part of the L0 trunk's
+Status: being built (2026-11-26); see "Build decisions". Replaces `UnitEncoder` and the order part of the L0 trunk's
 inputs (`l0_physics/encoders.py`, `trunk.py`). Sizes, the remaining unit inputs and
 the other token types are still open (see the end).
 
