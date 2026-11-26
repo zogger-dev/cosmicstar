@@ -471,7 +471,12 @@ window had no row (about half the passenger entries in one sample).
 - **Effect, player and global tokens:** not reviewed yet.
 - **Sizes:** reference table size, heads, `d_k`, MLP widths.
 - **Re-extraction for layout 4** (passenger fields, passenger abilities, `energy_max`): the
-  extractor is changed, the corpus is not re-extracted yet.
+  extractor is changed and tested on 2 games (4 views, 131–259 s a view, same frames and rows
+  as layout 3; passenger shields and energy live, e.g. a High Templar in a prism 131 → 200
+  energy), the corpus is not re-extracted yet.
+- **`abilities_queried` is false in every view extracted before 2026-11-26:** the extractor
+  queried once more after the game ended and counted the refusal as a failure (fixed). Nothing
+  may trust that flag on old views; the loader doesn't.
 - **Recalling the selected control group:** whether it resets the active subgroup (the
   tracker assumes it does; replays don't log it).
 - **Widow Mine reload:** hidden in the API (see "Units inside").

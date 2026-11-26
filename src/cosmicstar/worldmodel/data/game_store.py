@@ -378,15 +378,6 @@ class Game:
         self.nlog = ix["nlog_start"], ix["nlog_frame"], ix["nlog_contents"]
         self.rest = {s: statefile.load(f"{base}.p{s}.cst") for s in (1, 2)}
         self._eff_age = {}  # view -> effect_ages, made when first read
-        # the passengers' own available abilities were asked for (layout 4)
-        self.pab_ok = {
-            s: bool(
-                json.loads(str(self.rest[s]["meta"])).get(
-                    "passenger_abilities_queried", False
-                )
-            )
-            for s in (1, 2)
-        }
         d = self.rest[1]
         self.meta = json.loads(str(d["meta"]))
         self.ruleset = self.meta["ruleset"]
@@ -829,11 +820,10 @@ class Game:
     def _with_ability(self, s, units, loop, abil):
         """The units of view s that can use raw ability abil at `loop` (frame loop - 1,
         which shows the state before that loop's events). A unit the frame doesn't list
-        on the map (in a transport, gone), or a view whose abilities weren't queried,
-        keeps the toggle: nothing says it can't."""
-        if not len(units) or not json.loads(str(self.rest[s]["meta"])).get(
-            "abilities_queried", False
-        ):
+        on the map (in a transport, gone) or lists with no abilities (not queried) keeps
+        the toggle: nothing says it can't. The views' abilities_queried flag can't
+        decide this: an extraction before 2026-11-26 set it false in every view."""
+        if not len(units):
             return units
         r, _ = self.views[s]
         f = min(max(loop - 1, 0), self.F - 1)
@@ -845,7 +835,8 @@ class Game:
         keep = []
         for k in units.tolist():
             j = where.get(k)
-            keep.append(j is None or abil in ab[off[j] : off[j + 1]])
+            listed = ab[off[j] : off[j + 1]] if j is not None else ()
+            keep.append(not len(listed) or abil in listed)
         return units[np.asarray(keep, bool)]
 
     def _actions(self, t0, L, row_of, swap, step=1):
@@ -1153,8 +1144,7 @@ class Game:
             col = lambda k: l[k].values.to_numpy(zero_copy_only=False)
             vid, vty, vhp = (col(k) for k in ("pass_id", "pass_type", "pass_hp"))
             full = "pass_shield" in l  # layout 4: every PassengerUnit field
-            full_ab = full and self.pab_ok[s]
-            if full_ab:
+            if full:
                 ab_n = col("pass_ab_n").astype(np.int64)
                 ab_off = np.asarray(l["pab_id"].offsets)
                 ab_id = col("pab_id")
@@ -1204,7 +1194,9 @@ class Game:
                     _null_unreported(num, out["unk"][f, r_], vitals=not full)
                     out["num"][f, r_] = num
                     out["cargo_slot"][f, r_] = it - offsets[i] + 1
-                    if full_ab:
+                    # known when the engine answered: a passenger always has some
+                    # (Smart, Stop, Move); none means the query wasn't answered
+                    if full and ab_n[it] > 0:
                         a = ab_at[it]
                         ab_rows += [(f, r_, q, ab_id[a + q]) for q in range(ab_n[it])]
                         out["unk"][f, r_, UNK["abilities"]] = 0

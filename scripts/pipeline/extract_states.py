@@ -933,6 +933,8 @@ def extract(
                 )
             )
         except (protocol.ProtocolError, ValueError) as ex:
+            if "Status.ended" in str(ex):  # the game ended: no refusal, nothing to ask
+                return {}
             ab_failed[0] = 1
             print(
                 f"available-abilities query refused, ab_* left empty: {str(ex)[:200]}",
@@ -969,6 +971,8 @@ def extract(
                 )
             )
         except (protocol.ProtocolError, ValueError) as ex:
+            if "Status.ended" in str(ex):
+                return {}
             pab_failed[0] = 1
             print(
                 f"passenger abilities query refused, pab_* left empty: {str(ex)[:200]}",
