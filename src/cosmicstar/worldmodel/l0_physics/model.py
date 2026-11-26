@@ -31,8 +31,9 @@ from .trunk import PhysicsEncoder
 def infer_physics_arch(
     path: str, ck: Any, sd: dict[str, torch.Tensor]
 ) -> dict[str, Any]:
-    """Resolve `Physics` trunk/RoPE kwargs from embedded checkpoint config, sibling
-    `config.json`, and tensor shapes (defaulting pre-`rope_lo` checkpoints to `1/32`)."""
+    """Resolve `Physics` trunk/RoPE/encoder kwargs from embedded checkpoint config,
+    sibling `config.json`, and tensor shapes (defaulting pre-`rope_lo` checkpoints to
+    `1/32`, and the reference-table and pooling sizes to 64, 4 heads, d_k 32)."""
     cfg: dict[str, Any] = {}
     if isinstance(ck, dict) and isinstance(ck.get("config"), dict):
         cfg = dict(ck["config"])
@@ -85,6 +86,9 @@ def infer_physics_arch(
     )
     rope_lo = float(cfg["rope_lo"]) if "rope_lo" in cfg else LEGACY_ROPE_SHORTEST
     return dict(
+        ref_d=int(cfg.get("ref_d", 64)),
+        pool_heads=int(cfg.get("pool_heads", 4)),
+        pool_dk=int(cfg.get("pool_dk", 32)),
         d=d,
         blocks=blocks,
         heads=heads,
@@ -115,7 +119,7 @@ class Physics(PhysicsLossesMixin, nn.Module):
         **kw,
     ):
         super().__init__()
-        self.enc = PhysicsEncoder(vocab, avocab, d, rope_lo=rope_lo, **kw)
+        self.enc = PhysicsEncoder(avocab, d, rope_lo=rope_lo, **kw)
         h_dim = self.enc.d_tube
         self.g = mlp(h_dim, h_dim, 2 * h_dim)
         nn.init.zeros_(self.g[-1].weight)

@@ -39,6 +39,8 @@ from ..core.constants import (
     NEUTRAL_PLAYER,
     N_EFFECT_IDS,
     N_RAW_ABILITY_IDS,
+    N_RAW_UNIT_IDS,
+    N_UPGRADE_IDS,
     PC_KEYS,
     WORKER_TYPES,
 )
@@ -332,7 +334,6 @@ class Game:
         self.acts = None
         self.recip: dict = {}
         self.autocast: dict = {}
-        self.family: dict = {}  # ability family of a link name (ActionVocab)
         # any view's unit id -> a flat index over all rows: tags are the same in every
         # view, so a pointer reaches a row in another view, and a neutral's tags all
         # reach its one row
@@ -510,10 +511,10 @@ class Game:
 
     def _autocast(self, out, t0, L, step=1):
         """The abilities each row has on autocast per frame: [(frame, row, raw ability
-        id, family, button)]. A row starts from its type's defaults in the ruleset's
-        game data, per frame since types change on morph; a toggle sets one ability of
-        a unit from the frame after its loop's on, like any other action's effect, and
-        holds whatever the unit's type. Family and button serve the old encoder.
+        id)]. A row starts from its type's defaults in the ruleset's game data, per
+        frame since types change on morph; a toggle sets one ability of a unit from the
+        frame after its loop's on, like any other action's effect, and holds whatever
+        the unit's type.
         """
         defaults = rule_ids().defaults(self.ruleset)
         mask, ty = out["mask"], out["type"]
@@ -550,17 +551,7 @@ class Game:
                     np.stack([f, np.full_like(f, r_), np.full_like(f, abil)], 1),
                 ]
             )
-        on_ = on_[np.lexsort((on_[:, 2], on_[:, 1], on_[:, 0]))].astype(np.int64)
-        table = rule_ids().abilities(self.ruleset)
-        uq, inv = np.unique(on_[:, 2], return_inverse=True)
-        fam_but = np.array(
-            [
-                (self.family.get(table[a]["link_name"], 1), table[a]["link_index"] + 1)
-                for a in uq.tolist()
-            ],
-            np.int64,
-        ).reshape(-1, 2)
-        return np.concatenate([on_, fam_but[inv.reshape(-1)]], 1)
+        return on_[np.lexsort((on_[:, 2], on_[:, 1], on_[:, 0]))].astype(np.int64)
 
     def _upgrades(self, t0, L, swap, step=1):
         """Each player's completed upgrades per frame: [(frame, player index, raw
@@ -734,7 +725,6 @@ class Game:
                     )
         # autocast: the observation never shows it, so each toggle's state is remembered
         # per unit: (loop, on, raw ability id, unit ids) per view
-        self.family = avocab.family
         self.autocast = {}
         for s in (1, 2):
             d = self.rest[s]
@@ -1377,14 +1367,18 @@ def effect_ages(d, near=1.5):
     return age
 
 
-def _raw_abilities(a):
-    """Raw engine ability ids, checked against the reference table's rows."""
+def _raw_ids(a, n, what):
+    """Raw engine ids, checked against the reference table's n rows here: out of range
+    they would surface on the GPU as an opaque device-side assert."""
     a = a.astype(np.int64)
-    assert ((a >= 0) & (a < N_RAW_ABILITY_IDS)).all(), (
-        f"ability ids {a.min(initial=0)}..{a.max(initial=0)} outside"
-        f" 0..{N_RAW_ABILITY_IDS - 1}"
+    assert ((a >= 0) & (a < n)).all(), (
+        f"{what} ids {a.min(initial=0)}..{a.max(initial=0)} outside 0..{n - 1}"
     )
     return a
+
+
+def _raw_abilities(a):
+    return _raw_ids(a, N_RAW_ABILITY_IDS, "ability")
 
 
 def _token_xy(out, bb, wh, point, trow, point_first):
@@ -1440,7 +1434,9 @@ def collate(windows, vocab, rng=None, drop_dense_slots=False):
         out[k] = torch.from_numpy(buf)
     out["addon_row"] = out["addon_row"].long()
     out["cargo_slot"] = out["cargo_slot"].long().clamp(max=N_CARGO)
-    out["rtype"] = out["type"].long()
+    out["rtype"] = torch.from_numpy(
+        _raw_ids(out["type"].numpy(), N_RAW_UNIT_IDS, "unit")
+    )
     out["type"] = torch.from_numpy(
         vocab.unit_index(out["rtype"].numpy()).astype(np.int64)
     )
@@ -1601,30 +1597,21 @@ def collate(windows, vocab, rng=None, drop_dense_slots=False):
         np.clip(v[:, 0], 0, 511).astype(np.int64) if len(v) else np.zeros(0, np.int64)
     )
     at, wh, v = cat("rally")
-    if len(at):
-        bb = bh(at)
-        ux, uy = (
-            out["x"].numpy()[bb, wh[:, 0], wh[:, 1]],
-            out["y"].numpy()[bb, wh[:, 0], wh[:, 1]],
-        )
+    first = wh[:, 2] == 0  # the first rally per row, a loss target
+    if first.any():
+        bb, wf = bh(at)[first], wh[first]
+        ux, uy = (out[k].numpy()[bb, wf[:, 0], wf[:, 1]] for k in ("x", "y"))
         hx, hy = out["half"].numpy()[bb, 0], out["half"].numpy()[bb, 1]
-        feat = np.stack(
+        rally[bb, wf[:, 0], wf[:, 1]] = np.stack(
             [
-                np.clip((v[:, 0] - ux) / hx, -2, 2),
-                np.clip((v[:, 1] - uy) / hy, -2, 2),
-                v[:, 2] >= 0,
+                np.ones(len(bb)),
+                np.clip((v[first, 0] - ux) / hx, -2, 2),
+                np.clip((v[first, 1] - uy) / hy, -2, 2),
+                v[first, 2] >= 0,
             ],
             1,
-        ).astype(np.float32)
-        first = wh[:, 2] == 0
-        rally[bb[first], wh[first, 0], wh[first, 1]] = np.concatenate(
-            [np.ones((first.sum(), 1), np.float32), feat[first]], 1
         )
-    else:
-        feat = np.zeros((0, 3), np.float32)
-    out["rally_at"], out["rally_feat"] = torch.from_numpy(
-        at.astype(np.int64)
-    ), torch.from_numpy(feat)
+    out["rally_at"] = torch.from_numpy(at.astype(np.int64))
     out["rally_first"], out["ord_row"] = torch.from_numpy(rally), torch.from_numpy(
         ord_row
     )
@@ -1634,7 +1621,6 @@ def collate(windows, vocab, rng=None, drop_dense_slots=False):
         np.minimum(wh[:, 2], ORD_SLOTS - 1).astype(np.int64)
     )
     out["rally_trow"] = torch.from_numpy(v[:, 2].astype(np.int64))
-    out["rally_has_tgt"] = torch.from_numpy(v[:, 3] > 0)
     out["rally_xy"] = torch.from_numpy(
         _token_xy(out, bh(at), wh, v[:, 0:2], v[:, 2], point_first=False)
     )
@@ -1751,13 +1737,12 @@ def collate(windows, vocab, rng=None, drop_dense_slots=False):
     av = np.concatenate([w["autocast"] for w in windows])
     out["auto_at"] = torch.from_numpy(np.concatenate(au).astype(np.int64))
     out["auto_abil"] = torch.from_numpy(_raw_abilities(av[:, 2]))
-    out["auto_fam"], out["auto_but"] = (torch.from_numpy(av[:, k]) for k in (3, 4))
-    out["auto_on"] = torch.ones(len(av), dtype=torch.int64)  # the list holds the on set
     # completed upgrades: (b * F + f), player index, raw id
     up = np.concatenate(
         [np.zeros((0, 3), np.int64)]
         + [w["upgrades"] + [b * F_, 0, 0] for b, w in enumerate(windows)]
     )
+    _raw_ids(up[:, 2], N_UPGRADE_IDS, "upgrade")
     out["upg_at"], out["upg_player"], out["upg_id"] = (
         torch.from_numpy(up[:, k].copy()) for k in range(3)
     )

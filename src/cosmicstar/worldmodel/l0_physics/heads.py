@@ -17,7 +17,7 @@ from .encoders import N_FLAGS, I
 from .trunk import GRID, N_CODES, pointer_pairs
 
 # Active SC2 unit flag bits out of N_FLAGS = 16:
-#   u_flags  (0..6): FLYING, BURROWED, IN_CARGO, POWERED, HALLUCINATION, DETECTOR, RADAR
+#   u_flags  (0..6): FLYING, BURROWED, CLOAKED, HALLUC, SNAPSHOT, POWERED, SELECTED
 #   u_flags2 (8..10): ACTIVE, BLIP, ONSCREEN (bit 10 kept so the model tracks camera
 #                     movement and player visual attention)
 # NOTE: Unused engine padding bits (7, 11, 12, 13, 14, 15) are dropped from loss

@@ -520,6 +520,16 @@ def main():
     ap.add_argument("--heads", type=int, default=8)
     ap.add_argument("--kv_heads", type=int, default=4)
     ap.add_argument("--ff", type=int, default=1024)
+    ap.add_argument(
+        "--ref_d",
+        type=int,
+        default=64,
+        help="width of the unit, ability, buff and upgrade reference tables",
+    )
+    ap.add_argument(
+        "--pool_heads", type=int, default=4, help="heads of the gated ability/buff pool"
+    )
+    ap.add_argument("--pool_dk", type=int, default=32, help="gated pool head width")
     ap.add_argument("--ckpt", action="store_true", help="gradient checkpointing")
     ap.add_argument("--no_compile", action="store_true")
     ap.add_argument("--workers", type=int, default=6)
@@ -642,6 +652,9 @@ def main():
         tubelet=args.tubelet,
         d_tube=args.d_tube,
         rope_lo=args.rope_lo,
+        ref_d=args.ref_d,
+        pool_heads=args.pool_heads,
+        pool_dk=args.pool_dk,
     ).cuda()
     model.enc.grad_ckpt = args.ckpt
     if not args.no_compile:

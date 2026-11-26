@@ -1,8 +1,10 @@
 """The physics model's input tokens: one per unit row, per effect, per player and the
-window's global token, and one per action. Each kind has its own encoder; a few
-embeddings are shared between kinds (see EntityEncoder).
+window's global token, per order in a unit's queue, per rally point, per completed
+upgrade, and one per action. Each kind has its own encoder; units, orders, rallies and
+upgrades look their ids up in one set of reference tables (see EntityEncoder).
 
-Every encoder takes the collated batch and returns tokens [B, F, n, d]; masking and the
+Units, effects, globals and actions come as tokens [B, F, n, d]; orders, rallies and
+upgrades as flat lists [n, d], one row per item of the batch's lists. Masking and the
 layout of the sequence are the physics encoder's."""
 
 import math
@@ -16,6 +18,8 @@ from ..core.constants import (
     N_BUFF_IDS,
     N_EFFECT_IDS,
     N_RAW_ABILITY_IDS,
+    N_RAW_UNIT_IDS,
+    N_UPGRADE_IDS,
 )
 from ..data.action_tokens import (
     C_ACTION,
@@ -25,7 +29,7 @@ from ..data.action_tokens import (
     N_REMOVE,
     N_SUBGROUPS,
 )
-from ..data.game_store import C_LIVE, I, N_CARGO, PROD, QUEUE, RAW_NUMS
+from ..data.game_store import C_LIVE, I, N_CARGO, ORD_SLOTS
 from ..nn.layers import mlp
 
 PLY_IN_IDX = (0, 1, 10, 11, 12)  # player token inputs: minerals, vespene, cam_x, cam_y, cam_ok
@@ -34,16 +38,17 @@ PLY_PROBE_IDX = (2, 3, 4, 5, 6, 7, 9)
 # a row's place: sin and cos of x and y at wavelengths from 1 to 256 map units
 MAP_WAVES = 8
 N_FLAGS = 16  # flags, flags2 bits
-# embedded numbers per row, see row_numbers
-ROW_NUMS = len(RAW_NUMS) + 8 + 4 * MAP_WAVES + N_FLAGS
+# the flag bits a unit's state keeps: hallucinated, powered, active, blip, on screen.
+# Flying and burrowed are in the type, cloaked and snapshot in the cloak and display
+# one-hots, selected in control group bit 10
+STATE_FLAG_BITS = (3, 5, 8, 9, 10)
+# numbers per row, see unit_state: 12 scalars, display 1..4, cloak 0..4, inside 1 and
+# 2, not alive, flags, control groups, cargo slot 1..N_CARGO, owner, perspective, place
+C_STATE = (
+    12 + 4 + 5 + 3 + len(STATE_FLAG_BITS) + C_GROUPS + N_CARGO + 2 + 2 + 4 * MAP_WAVES
+)
 STENCIL = 5  # 5 x 5 local 1-cell terrain/pathing/creep/visibility patch per unit
 C_TERRAIN = 2 + (2 + C_LIVE) * STENCIL * STENCIL
-
-
-def left_to_go(feat, j):
-    """feat with its progress column j as 1 - progress: bfloat16 resolves values near 0
-    finely and near 1 to 0.004, and completion is the moment that matters."""
-    return torch.cat([feat[:, :j], 1 - feat[:, j : j + 1], feat[:, j + 1 :]], 1)
 
 
 def effect_numbers(b):
@@ -65,47 +70,51 @@ def effect_numbers(b):
     ).to(b["eff_radius"].dtype)
 
 
-def row_numbers(b):
-    """[B, F, R, ROW_NUMS] scaled numbers of the rows."""
+def owner_bits(o):
+    """[..., 2] one bit per player position from owner indices (0, 1, 2 neutral):
+    [1, 0] player 0, [0, 1] player 1, [0, 0] neutral. Positions are swapped per sample,
+    so neither bit carries a bias."""
+    return torch.stack([o == 0, o == 1], -1)
+
+
+def unit_state(b):
+    """[B, F, R, C_STATE] what changes about a unit during a game, scaled. What its type
+    fixes (maximum HP, radius, ranges) comes from E_unit, and upgrade levels from the
+    upgrade tokens."""
     n = b["num"]
+    B, F_, R = b["mask"].shape
     g = lambda k: n[..., I[k]]
-    hpm, shm, bm = g("hp_max"), g("shield_max"), g("buff_max")
+    bm = g("buff_max")
     log = lambda x, s=8.0: torch.log1p(x.clamp(min=0)) / s
-    out = [
-        (g("hp") / hpm.clamp(min=1)) * (hpm > 0),
-        (g("shield") / shm.clamp(min=1)) * (shm > 0),
+    one = [
+        log(g("hp")),  # absolute amounts: the maximum is the type's
+        log(g("shield")),
         g("energy") / 200,
-        log(hpm),
-        log(shm),
         1 - g("build"),  # left to go: bfloat16 is fine near 0, where completion is
         log(g("contents")),
-        g("harvesters") / 16,
-        g("ideal_harvesters") / 16,
         g("facing").sin(),
         g("facing").cos(),
-        g("radius") / 4,
         g("weapon_cooldown").clamp(min=0) / 32,
         g("cargo_used") / 8,
-        g("cargo_max") / 8,
         (g("buff_remain") / bm.clamp(min=1)) * (bm > 0),
         log(bm),
-        g("detect_range") / 12,
-        g("radar_range") / 32,
-        g("atk_up") / 3,
-        g("arm_up") / 3,
-        g("shd_up") / 3,
-        g("add_on") >= 0,
-        g("engaged") >= 0,
         g("z") / 16,
     ]
-    out += [(g("display") == k) for k in (1, 2, 3)] + [
-        (g("cloak") == k) for k in (0, 1, 2, 3)
-    ]
-    out += [b["inside"] == 1, b["inside"] == 2, ~b["alive"], b["parent_row"] >= 0]
-    # flags, flags2: hallucinated, powered, burrowed, selected and the rest, as bits
+    # the engine's enums as reported: display 1 visible, 2 snapshot, 3 hidden, 4
+    # placeholder; cloak 0 unknown, 1 cloaked, 2 detected, 3 not cloaked, 4 allied
+    one += [(g("display") == k) for k in (1, 2, 3, 4)]
+    one += [(g("cloak") == k) for k in range(5)]
+    one += [b["inside"] == 1, b["inside"] == 2, ~b["alive"]]
     bits = g("flags").long() | (g("flags2").long() << 8)
-    out += list(
-        ((bits[..., None] >> torch.arange(N_FLAGS, device=n.device)) & 1).unbind(-1)
+    one += [(bits >> i) & 1 for i in STATE_FLAG_BITS]
+    # a passenger's place in its transport's list, which is load order
+    slot = b["cargo_slot"][..., None] == torch.arange(1, N_CARGO + 1, device=n.device)
+    who = torch.cat(
+        [
+            owner_bits(b["owner"])[:, None].expand(B, F_, R, 2).to(n.dtype),
+            b["view"][:, None, None].expand(B, F_, R, 2).to(n.dtype),  # whose view
+        ],
+        -1,
     )
     # where on the map, in map units: wavelengths from 1 to 256 map units
     w = (
@@ -113,10 +122,13 @@ def row_numbers(b):
         * math.pi
         / torch.logspace(math.log10(1.0), math.log10(256.0), MAP_WAVES, device=n.device)
     )
-    for k in ("x", "y"):
-        a = b[k][..., None].float() * w
-        out += list(a.sin().unbind(-1)) + list(a.cos().unbind(-1))
-    return torch.stack([x.to(n.dtype) for x in out], -1)
+    place = [b[k][..., None].float() * w for k in ("x", "y")]
+    place = [f(a) for a in place for f in (torch.sin, torch.cos)]
+    return torch.cat(
+        [torch.stack([x.to(n.dtype) for x in one], -1)]
+        + [x.to(n.dtype) for x in (b["groups"], slot, who, *place)],
+        -1,
+    )
 
 
 def unit_terrain(b):
@@ -169,7 +181,7 @@ def unit_terrain(b):
 
 class ActionEncoder(nn.Module):
     """[B, F, A, d]: one token per action, the sum of its parts' embeddings through an
-    MLP. Owns the family, button and player embeddings the entity encoders share."""
+    MLP. Owns the player embedding the global encoder shares."""
 
     def __init__(self, avocab, d):
         super().__init__()
@@ -201,137 +213,200 @@ class ActionEncoder(nn.Module):
         return self.mix(n)
 
 
-class UnitEncoder(nn.Module):
-    """[B, F, R, d]: one token per unit row. Its type, owner, numbers, local 5x5 1-cell
-    terrain patch, cargo slot and control groups; and the mean of each list it carries:
-    orders, production, buffs, rallies, available abilities and autocast settings.
-    Pointers (engaged, container, order target) are routed via attention edge biases,
-    keeping unit embeddings free of random identity codes."""
+class RefTables(nn.Module):
+    """E_unit, E_abil, E_buff and E_upgrade: one learned row per raw engine id, all
+    `ref_d` wide. Every consumer looks rows up here, so an ability is one vector whether
+    a unit can cast it, has it on autocast or has it queued."""
 
-    def __init__(self, vocab, d, family, button):
+    def __init__(self, ref_d):
         super().__init__()
-        self.unit = nn.Embedding(vocab.n_units, d)
-        self.ability = nn.Embedding(vocab.n_abilities, d)
-        self.owner = nn.Embedding(3, d)
-        self.num = mlp(ROW_NUMS, d)
+        self.d = ref_d
+        self.unit = nn.Embedding(N_RAW_UNIT_IDS, ref_d)
+        self.abil = nn.Embedding(N_RAW_ABILITY_IDS, ref_d)
+        self.buff = nn.Embedding(N_BUFF_IDS, ref_d)
+        self.upgrade = nn.Embedding(N_UPGRADE_IDS, ref_d)
+
+
+def sum_items(items, at, n):
+    """[n, ...] the sum of each index's items: items [k, ...], at [k] in 0..n-1."""
+    return items.new_zeros((n,) + items.shape[1:]).index_add(0, at, items)
+
+
+class GatedPool(nn.Module):
+    """[N, heads * dk] a set per token, pooled with a query from the token: each item
+    weighted by its own sigmoid gate, so an absent item adds exactly nothing, the count
+    stays in the sum and an empty set gives the learned 'none' vector, not NaN. Computed
+    per real (token, item) pair, sized by the item count."""
+
+    def __init__(self, d, ref_d, heads, dk):
+        super().__init__()
+        self.heads, self.dk = heads, dk
+        self.norm = nn.LayerNorm(d)
+        self.q = nn.Linear(d, heads * dk, bias=False)
+        self.k = nn.Linear(ref_d, heads * dk, bias=False)
+        self.v = nn.Linear(ref_d, heads * dk, bias=False)
+        # the gate starts open, so the pool starts as a plain sum
+        self.gate_bias = nn.Parameter(torch.full((heads,), 3.0))
+        self.none = nn.Parameter(torch.zeros(heads * dk))
+        nn.init.normal_(self.none, std=0.02)
+
+    def forward(self, h, at, e):
+        """h [N, d] tokens, at [k] each item's token, e [k, ref_d] the items' rows ->
+        (pooled [N, heads * dk], item count [N])."""
+        N, H, dk = h.shape[0], self.heads, self.dk
+        q = self.q(self.norm(h)).view(N, H, dk)[at]
+        k, v = self.k(e).view(-1, H, dk), self.v(e).view(-1, H, dk)
+        gate = torch.sigmoid(
+            (q * k.to(q.dtype)).sum(-1) / math.sqrt(dk) + self.gate_bias.to(q.dtype)
+        )
+        pooled = sum_items((gate[..., None] * v.to(q.dtype)).flatten(1), at, N)
+        cnt = sum_items(torch.ones_like(at, dtype=torch.float32), at, N)
+        return pooled + self.none.to(pooled.dtype) * (cnt == 0)[:, None], cnt
+
+
+class UnitEncoder(nn.Module):
+    """[B, F, R, d]: one token per unit row, in two stages so the pools are conditioned
+    on the unit. Stage 1 reads its state, local 5x5 1-cell terrain patch, type (E_unit)
+    and autocast set (a plain sum: 0-2 items, every one matters); stage 2 adds the gated
+    pools of its available abilities and its buffs, with their counts. Orders are tokens
+    of their own; pointers (engaged, container, add-on) are attention edges."""
+
+    def __init__(self, d, refs, pool_heads, pool_dk):
+        super().__init__()
+        self.refs = refs  # shared with the order, rally and upgrade encoders
+        ref_d, w = refs.d, pool_heads * pool_dk
+        self.state = nn.Linear(C_STATE, d)
         self.terrain = mlp(C_TERRAIN, d)
-        self.cargo_slot = nn.Embedding(N_CARGO + 1, d, padding_idx=0)
-        self.groups = nn.Linear(C_GROUPS, d)
-        self.buff = nn.Embedding(N_BUFF_IDS, d)
-        self.bag_in = nn.ModuleDict(
-            dict(ord=mlp(4, d), prod=mlp(2, d), rally=mlp(3, d))
-        )
-        self.bag_slot = nn.ModuleDict(
-            dict(ord=nn.Embedding(QUEUE, d), prod=nn.Embedding(PROD, d))
-        )  # which place in the queue: 0 is now
-        self.bag_len = nn.ModuleDict(
-            dict(ord=nn.Embedding(QUEUE + 1, d), prod=nn.Embedding(PROD + 1, d))
-        )
-        self.slot0_mix = nn.ModuleDict(dict(ord=mlp(d, d), prod=mlp(d, d)))
-        self.raw_ability = nn.Embedding(N_RAW_ABILITY_IDS, d)
-        self.auto_on = nn.Embedding(2, d)
-        self.family, self.button = family, button  # shared with ActionEncoder
+        # W_ac: on autocast and castable now (W_av, in the pool) are different vectors
+        # of one ability
+        self.autocast = nn.Linear(ref_d, ref_d, bias=False)
+        self.stage1 = mlp(d + 2 * ref_d, d)
+        self.avail = GatedPool(d, ref_d, pool_heads, pool_dk)
+        self.buffs = GatedPool(d, ref_d, pool_heads, pool_dk)
+        self.stage2 = mlp(d + 2 * w + 2, d)
 
-    def _bag(self, name, b, emb):
-        """Mean of a list-valued state per token: [B * F * R] flat index, embedded
-        items."""
-        where, B, F_, R = b[f"{name}_at"], *b["mask"].shape
-        out = emb.new_zeros(B * F_ * R, emb.shape[-1]).index_add(0, where, emb)
-        cnt = (
-            torch.bincount(where, minlength=B * F_ * R)
-            .clamp(min=1)[:, None]
-            .to(emb.dtype)
-        )
-        return (out / cnt).view(B, F_, R, -1)
-
-    def _queue(self, name, b, emb, max_slots):
-        """Encode a queue with an explicit length embedding, an un-averaged active-slot
-        (slot 0) pathway, and a mean-bag of queued tail slots (1..max_slots-1)."""
-        where, B, F_, R = b[f"{name}_at"], *b["mask"].shape
-        N = B * F_ * R
-        slot = b[f"{name}_slot"]
-        in_q = b[f"{name}_in_q"] if f"{name}_in_q" in b else (slot < max_slots)
-        q_len = torch.bincount(where, minlength=N).clamp(max=max_slots)
-        out = self.bag_len[name](q_len).to(emb.dtype)
-        if len(where):
-            is0 = (slot == 0) & in_q
-            if is0.any():
-                out = out.index_add(
-                    0, where[is0], self.slot0_mix[name](emb[is0]).to(out.dtype)
-                )
-            rest = ~is0
-            if rest.any():
-                w_r = where[rest]
-                tail = out.new_zeros(N, out.shape[-1]).index_add(
-                    0, w_r, emb[rest].to(out.dtype)
-                )
-                cnt_r = (
-                    torch.bincount(w_r, minlength=N)
-                    .clamp(min=1)[:, None]
-                    .to(out.dtype)
-                )
-                out = out + tail / cnt_r
-        return out.view(B, F_, R, -1)
-
-    def _dense(self, b):
-        dt = b["num"].dtype
-        ids = (
-            self.unit(b["type"].long())
-            + self.owner(b["owner"])[:, None]
-            + self.num(row_numbers(b))
-            + self.terrain(unit_terrain(b))
-            + self.groups(b["groups"].to(dt))
-        )
-        if "cargo_slot" in b:
-            ids = ids + self.cargo_slot(b["cargo_slot"].long())
-        return ids
+    def _dense(self, b, auto):
+        """Stage 1, h_u [B, F, R, d]; auto [B, F, R, ref_d] the summed autocast set."""
+        s = self.state(unit_state(b)) + self.terrain(unit_terrain(b))
+        t = self.refs.unit(b["rtype"])
+        return self.stage1(torch.cat([s, t.to(s.dtype), auto.to(s.dtype)], -1))
 
     def forward(self, b):
-        ids = self._dense(b)
-        ids = ids + self._queue(
-            "ord",
-            b,
-            self.ability(b["ord_abil"])
-            + self.bag_in["ord"](left_to_go(b["ord_feat"], 3))
-            + self.bag_slot["ord"](b["ord_slot"]),
-            QUEUE,
+        B, F_, R = b["mask"].shape
+        N = B * F_ * R
+        abil = self.refs.abil
+        auto = sum_items(self.autocast(abil(b["auto_abil"])), b["auto_at"], N)
+        h = self._dense(b, auto.view(B, F_, R, -1)).reshape(N, -1)
+        avail, n_avail = self.avail(h, b["ab_at"], abil(b["ab_id"]))
+        buffs, n_buffs = self.buffs(h, b["buff_at"], self.refs.buff(b["buff_id"]))
+        tok = self.stage2(
+            torch.cat(
+                [
+                    h,
+                    avail.to(h.dtype),
+                    torch.log1p(n_avail)[:, None].to(h.dtype),
+                    buffs.to(h.dtype),
+                    torch.log1p(n_buffs)[:, None].to(h.dtype),
+                ],
+                -1,
+            )
         )
-        ids = ids + self._queue(
-            "prod",
-            b,
-            self.ability(b["prod_abil"])
-            + self.bag_in["prod"](left_to_go(b["prod_feat"], 0))
-            + self.bag_slot["prod"](b["prod_slot"]),
-            PROD,
+        return tok.view(B, F_, R, -1)
+
+
+def _item_row(b, at):
+    """(batch index, frame, row) of flat (b * F + f) * R + r list indices."""
+    F_, R = b["mask"].shape[1:]
+    return at // (F_ * R), (at // R) % F_, at % R
+
+
+class OrderEncoder(nn.Module):
+    """[n, d]: one token per order in a unit's queue: its ability (E_abil), its place
+    in the queue (8 and later share a row), work left and whether it targets a unit,
+    and the issuing unit's owner. Production is an ordinary order."""
+
+    def __init__(self, d, refs):
+        super().__init__()
+        self.refs = refs
+        self.abil = nn.Linear(refs.d, d, bias=False)
+        self.slot = nn.Embedding(ORD_SLOTS, d)
+        self.num = mlp(2, d)
+        self.owner = nn.Linear(2, d, bias=False)
+        self.kind = nn.Parameter(torch.zeros(d))  # the token type
+        nn.init.normal_(self.kind, std=0.02)
+
+    def forward(self, b):
+        bi, _, r = _item_row(b, b["ord_at"])
+        left = b["ord_left"]
+        num = torch.stack([left, b["ord_has_tgt"].to(left.dtype)], -1)
+        return (
+            self.abil(self.refs.abil(b["ord_abil_raw"]))
+            + self.slot(b["ord_slot9"])
+            + self.num(num)
+            + self.owner(owner_bits(b["owner"][bi, r]).to(left.dtype))
+            + self.kind
         )
-        ids = ids + self._bag("buff", b, self.buff(b["buff_id"]))
-        ids = ids + self._bag("rally", b, self.bag_in["rally"](b["rally_feat"]))
-        ids = ids + self._bag("ab", b, self.raw_ability(b["ab_id"]))
-        ids = ids + self._bag(
-            "auto",
-            b,
-            self.family(b["auto_fam"])
-            + self.button(b["auto_but"])
-            + self.auto_on(b["auto_on"]),
+
+
+class RallyEncoder(nn.Module):
+    """[n, d]: one token per rally point: its slot (units, workers), the producer's
+    owner and type (E_unit). No ability: the engine doesn't report which one set it."""
+
+    def __init__(self, d, refs):
+        super().__init__()
+        self.refs = refs
+        self.slot = nn.Embedding(ORD_SLOTS, d)
+        self.owner = nn.Linear(2, d, bias=False)
+        self.producer = nn.Linear(refs.d, d, bias=False)
+        self.kind = nn.Parameter(torch.zeros(d))  # the token type
+        nn.init.normal_(self.kind, std=0.02)
+
+    def forward(self, b):
+        bi, f, r = _item_row(b, b["rally_at"])
+        return (
+            self.slot(b["rally_slot"])
+            + self.owner(owner_bits(b["owner"][bi, r]).to(self.kind.dtype))
+            + self.producer(self.refs.unit(b["rtype"][bi, f, r]))
+            + self.kind
         )
-        return ids
+
+
+class UpgradeEncoder(nn.Module):
+    """[n, d]: one token per upgrade a player has completed: E_upgrade and the player.
+    Units take upgrades into account by attending to them."""
+
+    def __init__(self, d, refs):
+        super().__init__()
+        self.refs = refs
+        self.upgrade = nn.Linear(refs.d, d, bias=False)
+        self.owner = nn.Linear(2, d, bias=False)
+        self.kind = nn.Parameter(torch.zeros(d))  # the token type
+        nn.init.normal_(self.kind, std=0.02)
+
+    def forward(self, b):
+        return (
+            self.upgrade(self.refs.upgrade(b["upg_id"]))
+            + self.owner(owner_bits(b["upg_player"]).to(self.kind.dtype))
+            + self.kind
+        )
 
 
 class EffectEncoder(nn.Module):
-    """[B, F, X, d]: one token per effect of a frame: its type, owner (the unit
-    encoder's owner embedding), radius, age, and optional viewer embedding."""
+    """[B, F, X, d]: one token per effect of a frame: its type, owner bits, radius, age,
+    and optional viewer embedding."""
 
-    def __init__(self, d, owner):
+    def __init__(self, d):
         super().__init__()
         self.effect = nn.Embedding(N_EFFECT_IDS, d)
         self.num = nn.Linear(2 + 2 * EFF_WAVES, d)
-        self.owner = owner  # shared with UnitEncoder
+        self.owner = nn.Linear(2, d, bias=False)
 
     def forward(self, b, player=None):
+        num = effect_numbers(b)
         out = (
             self.effect(b["eff_type"])
-            + self.owner(b["eff_owner"])
-            + self.num(effect_numbers(b))
+            + self.owner(owner_bits(b["eff_owner"]).to(num.dtype))
+            + self.num(num)
         )
         if player is not None and "eff_view" in b:
             out = out + player(b["eff_view"])
@@ -367,18 +442,29 @@ class GlobalEncoder(nn.Module):
 
 
 class EntityEncoder(nn.Module):
-    """Every entity token of a window: (globals [B, F, 3, d], units [B, F, R, d],
-    effects [B, F, X, d]). Units and effects share the owner embedding; units read the
-    action encoder's family and button embeddings for autocast, and players its player
-    embedding."""
+    """Every entity token of a window: globals [B, F, 3, d], units [B, F, R, d],
+    effects [B, F, X, d], and orders, rallies and upgrades [n, d]. Units, orders,
+    rallies and upgrades share the reference tables; players read the action encoder's
+    player embedding."""
 
-    def __init__(self, vocab, d, actions):
+    def __init__(self, d, actions, ref_d=64, pool_heads=4, pool_dk=32):
         super().__init__()
+        self.refs = RefTables(ref_d)
         self.globals = GlobalEncoder(d, actions.player)
-        self.units = UnitEncoder(vocab, d, actions.family, actions.button)
-        self.effects = EffectEncoder(d, self.units.owner)
+        self.units = UnitEncoder(d, self.refs, pool_heads, pool_dk)
+        self.effects = EffectEncoder(d)
+        self.orders = OrderEncoder(d, self.refs)
+        self.rallies = RallyEncoder(d, self.refs)
+        self.upgrades = UpgradeEncoder(d, self.refs)
         self.use_eff_view = False
 
     def forward(self, b):
         ply = self.globals.player if self.use_eff_view else None
-        return self.globals(b), self.units(b), self.effects(b, ply)
+        return (
+            self.globals(b),
+            self.units(b),
+            self.effects(b, ply),
+            self.orders(b),
+            self.rallies(b),
+            self.upgrades(b),
+        )

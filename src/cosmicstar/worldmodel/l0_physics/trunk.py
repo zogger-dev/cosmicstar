@@ -16,9 +16,23 @@ from .encoders import ActionEncoder, EntityEncoder, I
 
 GRID = 16  # map anchor cells per side
 N_CODES = 5  # action-to-entity pair bias codes (see pointer_pairs)
-# pointer edge types, each one row index per unit and frame (see _build_ctx); every
-# type has two directed bias rows per head: pointer -> partner, partner -> pointer
-EDGE_TYPES = ("engaged", "parent", "ord0_target", "addon")
+# pointer edge types, each one partner token per token and frame (see _edges); every
+# type has two directed bias rows per head: pointer -> partner, partner -> pointer.
+# Units point at their engaged target, container and add-on; orders at the unit that
+# issued them (split by queue slot: 0, 1, 2 and later) and at their target unit;
+# rallies at their producer and at their target unit
+EDGE_TYPES = (
+    "engaged",
+    "parent",
+    "addon",
+    "order_issuer0",
+    "order_issuer1",
+    "order_issuer2",
+    "order_target",
+    "rally_producer",
+    "rally_target",
+)
+SET_PAD = 16  # order, rally and upgrade sets are padded to a multiple of this
 
 
 class Block(nn.Module):
@@ -47,8 +61,13 @@ class Block(nn.Module):
         self.space = Heads(d, heads, kv_heads, dh=dh)
         self.ff_space = FeedForward(d, ff)
         self.ent = Attend()
-        # directed pointer edge biases in spatial attention, two rows per edge type
-        self.space_bias = nn.Parameter(torch.zeros(2 * len(EDGE_TYPES), heads))
+        # directed pointer edge biases in spatial attention, two rows per edge type.
+        # The front of the queue matters most: a unit and its current order start
+        # slightly drawn to each other
+        bias = torch.zeros(2 * len(EDGE_TYPES), heads)
+        i = EDGE_TYPES.index("order_issuer0")
+        bias[2 * i : 2 * i + 2] = 0.5
+        self.space_bias = nn.Parameter(bias)
         self.nt, self.na, self.nat = (
             nn.LayerNorm(d),
             nn.LayerNorm(d),
@@ -320,16 +339,54 @@ def _unit_ptr(row_idx, mask, g0, T):
     return full.reshape(B * F_, T)
 
 
+def _set_ptr(frame, tok, row, mask, g0, T):
+    """[BF, T]: list items' tokens `tok` of frames `frame` pointing at unit rows `row`
+    (-1: none), where the row is in the frame; -1 elsewhere. mask [BF, R]."""
+    R = mask.shape[1]
+    ok = (row >= 0) & (row < R)
+    if R:
+        ok = ok & mask[frame, row.clamp(0, R - 1)]
+    full = torch.full((mask.shape[0], T), -1, dtype=torch.int32, device=mask.device)
+    full[frame[ok], tok[ok]] = (row[ok] + g0).to(torch.int32)
+    return full
+
+
+@torch.no_grad()
+def _set_slots(frame, n_frames):
+    """Each list item's place in its frame's token set, and the sets' size: the most
+    items in a frame, rounded up to a multiple of SET_PAD so batches share compiled
+    shapes; 0 when the batch has none."""
+    if not len(frame):
+        return frame, 0
+    cnt = torch.zeros(n_frames, dtype=torch.long, device=frame.device)
+    cnt.index_add_(0, frame, torch.ones_like(frame))
+    order = torch.argsort(frame, stable=True)
+    slot = torch.empty_like(frame)
+    slot[order] = torch.arange(len(frame), device=frame.device) - (cnt.cumsum(0) - cnt)[
+        frame[order]
+    ]
+    return slot, -(-int(cnt.max()) // SET_PAD) * SET_PAD
+
+
+def _set_grid(x, frame, slot, n_frames, n):
+    """[n_frames, n, ...]: list items x [k, ...] at their frame and place, zeros
+    elsewhere."""
+    out = x.new_zeros((n_frames, n) + x.shape[1:])
+    out[frame, slot] = x
+    return out
+
+
 class PhysicsEncoder(nn.Module):
     """The whole sequence through the terrain tower and spatio-temporal blocks. When
-    tubelet > 1, reads persistent state (units, globals, map) once per tubelet at its
-    anchor frame (4m + k - 1), packs loop-rate effects over [4m .. 4m + k - 1] and
-    transition actions [4m + k - 1 .. 4m + 2k - 2] into a pure d_tube trunk, and emits
-    tubelet-rate clean and action-updated state tokens directly at width d_tube."""
+    tubelet > 1, reads persistent state (units, globals, map, and the order, rally and
+    upgrade sets) once per tubelet at its anchor frame (4m + k - 1), packs loop-rate
+    effects over [4m .. 4m + k - 1] and transition actions [4m + k - 1 .. 4m + 2k - 2]
+    into a pure d_tube trunk, and emits tubelet-rate clean and action-updated state
+    tokens directly at width d_tube. A frame's tokens: [3 globals | R units | effects |
+    orders | rallies | upgrades | map cells]."""
 
     def __init__(
         self,
-        vocab,
         avocab,
         d=128,
         blocks=6,
@@ -341,6 +398,9 @@ class PhysicsEncoder(nn.Module):
         tubelet=4,
         d_tube=256,
         rope_lo: float = ROPE_SHORTEST,
+        ref_d=64,
+        pool_heads=4,
+        pool_dk=32,
         **_unused,
     ):
         super().__init__()
@@ -348,7 +408,7 @@ class PhysicsEncoder(nn.Module):
         self.d_tube = d_tube if tubelet > 1 else d
         self.spatial_every = spatial_every
         self.acts = ActionEncoder(avocab, d)
-        self.entities = EntityEncoder(vocab, d, self.acts)
+        self.entities = EntityEncoder(d, self.acts, ref_d, pool_heads, pool_dk)
         self.tower = Tower(C_LIVE + C_STATIC, d)
         self.rope = RoPE2D(dh, lo=rope_lo, hi=256.0)
         self.rope_t = RoPE1D(dh)
@@ -359,6 +419,9 @@ class PhysicsEncoder(nn.Module):
             self.pers_pack = nn.Linear(d, d_tube)
             self.cell_pack = nn.Linear(d, d_tube)
             self.eff_pack = nn.Linear(tubelet * d + tubelet, d_tube)
+            self.ord_pack = nn.Linear(d, d_tube)
+            self.rally_pack = nn.Linear(d, d_tube)
+            self.upg_pack = nn.Linear(d, d_tube)
             self.act_pack = nn.Linear(d, d_tube)
             self.act_slot = nn.Embedding(tubelet, d_tube)
             b_dim = d_tube
@@ -437,7 +500,8 @@ class PhysicsEncoder(nn.Module):
     @staticmethod
     def _slice_state_frames(b, kf, k, M, F_use):
         """Slice persistent state (units, globals, map) at each tubelet's anchor frame
-        kf = 4m + (k - 1), remapping sparse per-unit bag indices to [B, M, R]."""
+        kf = 4m + (k - 1), remapping sparse per-unit bag indices to [B, M, R] and the
+        per-frame upgrade list to [B, M]."""
         B, F_, R = b["mask"].shape
         out = {
             key: b[key]
@@ -459,7 +523,8 @@ class PhysicsEncoder(nn.Module):
             "inside",
             "parent_row",
             "engaged_row",
-            "type",
+            "addon_row",
+            "rtype",
             "x",
             "y",
             "num",
@@ -471,12 +536,18 @@ class PhysicsEncoder(nn.Module):
             if key in b:
                 out[key] = b[key][:, kf]
         bag_cols = dict(
-            ord=("ord_abil", "ord_feat", "ord_slot", "ord_in_q"),
-            prod=("prod_abil", "prod_feat", "prod_slot", "prod_in_q"),
+            ord=(
+                "ord_abil_raw",
+                "ord_slot9",
+                "ord_left",
+                "ord_has_tgt",
+                "ord_xy",
+                "ord_trow",
+            ),
             buff=("buff_id",),
-            rally=("rally_feat",),
+            rally=("rally_slot", "rally_trow", "rally_xy"),
             ab=("ab_id",),
-            auto=("auto_fam", "auto_but", "auto_on"),
+            auto=("auto_abil",),
         )
         for bag, cols in bag_cols.items():
             at = b[f"{bag}_at"]
@@ -495,6 +566,12 @@ class PhysicsEncoder(nn.Module):
                 for col in cols:
                     if col in b:
                         out[col] = b[col][:0]
+        at = b["upg_at"]
+        bi, fi = at // F_, at % F_
+        keep = (fi < F_use) & ((fi % k) == (k - 1))
+        out["upg_at"] = bi[keep] * M + fi[keep] // k
+        for col in ("upg_player", "upg_id"):
+            out[col] = b[col][keep]
         return out
 
     def embed_map(self, b):
@@ -660,16 +737,15 @@ class PhysicsEncoder(nn.Module):
         pos,
         t_mask,
         loops,
-        edge_rows,
-        mask,
+        edges,
         act_mask_2k,
         act_xy,
         act_target,
         act_sel,
     ):
-        """Precompute spatial/temporal RoPE cosines+sines, unit pointers and action pairs
-        for either frame space (F_, T) or tubelet space (M, T_tube). edge_rows: one
-        [B, F_, R] row index per EDGE_TYPES entry, in that order."""
+        """Precompute spatial/temporal RoPE cosines+sines and action pairs for either
+        frame space (F_, T) or tubelet space (M, T_tube). edges: [P, B * F_, T] pointer
+        tokens, one per EDGE_TYPES entry, in that order (see _edges)."""
         K = act_mask_2k.shape[-1]
         A = 2 * K
         t_ang = self.rope_t.angles(loops)
@@ -691,7 +767,7 @@ class PhysicsEncoder(nn.Module):
             F=F_,
             valid=valid,
             ang=ang,
-            edges=torch.stack([_unit_ptr(r, mask, g0, T) for r in edge_rows]),
+            edges=edges,
             t_place=(p_k, p_t),
             ang_a=cos_sin(self.rope.angles(act_xy.reshape(B * F_, A, 2))),
             act_mask=act_mask,
@@ -714,6 +790,81 @@ class PhysicsEncoder(nn.Module):
             c["edges_ea"] = edges_ea
             fa = fa_ord
         return c, t_cs, fa
+
+    def _state_tokens(self, bs):
+        """Globals, units and the order, rally and upgrade lists of bs."""
+        e = self.entities
+        return e.globals(bs), e.units(bs), e.orders(bs), e.rallies(bs), e.upgrades(bs)
+
+    @staticmethod
+    def _sets(bs, center, toks):
+        """The order, rally and upgrade token sets of each frame of bs (anchor frames
+        when sliced per tubelet), one dict per set: each item's frame in B * F and place
+        in its frame's set, the set size n, tokens x [B * F, n, d], valid [B * F, n]
+        and RoPE2D places pos [B * F, n, 2] from the map center: an order at its target
+        or else its issuer, a rally at its target or else its point, an upgrade at
+        (0, 0) like the globals and players."""
+        B, F_, R = bs["mask"].shape
+        nf, Rd = B * F_, max(R, 1)
+        frames = (bs["ord_at"] // Rd, bs["rally_at"] // Rd, bs["upg_at"])
+        places = (
+            bs["ord_xy"] - center[frames[0] // F_],
+            bs["rally_xy"] - center[frames[1] // F_],
+            center.new_zeros(len(frames[2]), 2),
+        )
+        sets = []
+        for tok, f, xy in zip(toks, frames, places):
+            slot, n = _set_slots(f, nf)
+            grid = lambda x: _set_grid(x, f, slot, nf, n)
+            sets.append(
+                dict(
+                    frame=f,
+                    slot=slot,
+                    n=n,
+                    x=grid(tok),
+                    valid=grid(torch.ones_like(f, dtype=torch.bool)),
+                    pos=grid(xy.float()),
+                )
+            )
+        return sets
+
+    @staticmethod
+    def _edges(bs, sets, g0, o0, r0, T):
+        """[P, B * F, T] pointer tokens, one per EDGE_TYPES entry: units at their
+        engaged target, container and add-on; order tokens (from o0) at their issuer,
+        split by queue slot, and at their target unit; rally tokens (from r0) at their
+        producer and at their target unit."""
+        B, F_, R = bs["mask"].shape
+        Rd = max(R, 1)
+        mask = bs["mask"].reshape(B * F_, R)
+        unit = [
+            _unit_ptr(bs[k], bs["mask"], g0, T)
+            for k in ("engaged_row", "parent_row", "addon_row")
+        ]
+        so, sr = sets[0], sets[1]
+        o_tok, r_tok = o0 + so["slot"], r0 + sr["slot"]
+        issuer, slot = bs["ord_at"] % Rd, bs["ord_slot9"]
+        orders = [
+            _set_ptr(so["frame"], o_tok, torch.where(pick, issuer, -1), mask, g0, T)
+            for pick in (slot == 0, slot == 1, slot >= 2)
+        ]
+        orders.append(_set_ptr(so["frame"], o_tok, bs["ord_trow"], mask, g0, T))
+        rallies = [
+            _set_ptr(sr["frame"], r_tok, row, mask, g0, T)
+            for row in (bs["rally_at"] % Rd, bs["rally_trow"])
+        ]
+        return torch.stack(unit + orders + rallies)
+
+    @staticmethod
+    def _set_out(z, sets, starts, B, F_):
+        """The order, rally and upgrade tokens of z [B * F, T, d] as [B, F, n, d] under
+        'ord', 'rally' and 'upg', each with its valid mask [B, F, n] under
+        '<key>_valid'. Not normalized: nothing reads them yet."""
+        out = {}
+        for key, st, i in zip(("ord", "rally", "upg"), sets, starts):
+            out[key] = z[:, i : i + st["n"]].view(B, F_, st["n"], z.shape[-1])
+            out[f"{key}_valid"] = st["valid"].view(B, F_, st["n"])
+        return out
 
     def forward(self, b, last_action=True):
         """last_action False skips the final action step, when only the clean state is
@@ -743,15 +894,13 @@ class PhysicsEncoder(nn.Module):
             cells = checkpoint(
                 lambda _: self.embed_map(b_st), seed, use_reentrant=True
             )
-            G, rows = checkpoint(
-                lambda _: (self.entities.globals(b_st), self.entities.units(b_st)),
-                seed,
-                use_reentrant=True,
+            G, rows, *toks = checkpoint(
+                lambda _: self._state_tokens(b_st), seed, use_reentrant=True
             )
             eff = self.entities.effects(b, ply)
         else:
             cells = self.embed_map(b_st)
-            G, rows = self.entities.globals(b_st), self.entities.units(b_st)
+            G, rows, *toks = self._state_tokens(b_st)
             eff = self.entities.effects(b, ply)
         dt = (
             torch.get_autocast_dtype("cuda")
@@ -760,6 +909,12 @@ class PhysicsEncoder(nn.Module):
         )
         G = G.to(dt)
         rows = (rows * b_st["mask"][..., None]).to(dt)
+        sets = self._sets(b_st, b["center"], [t.to(dt) for t in toks])
+        for st, t in zip(sets, toks):
+            if not st["n"]:  # an empty set still reaches the loss, as effects do
+                rows = rows + t.sum().to(dt) * 0.0
+        so, sr, su = sets
+        n_set = so["n"] + sr["n"] + su["n"]
         eff = (eff[:, :F_use] * b["eff_mask"][:, :F_use, :, None]).to(dt)
         cells = cells.to(dt)
         acts = self.acts(b)[:, :F_use].to(dt)
@@ -781,38 +936,45 @@ class PhysicsEncoder(nn.Module):
                     G.reshape(B * F_, g0, d),
                     rows.reshape(B * F_, R, d),
                     eff.reshape(B * F_, X, d),
+                    *(st["x"] for st in sets),
                     cells,
                 ],
                 1,
             )
             n = g0 + R + X
-            T = n + S
+            o0, r0, u0 = n, n + so["n"], n + so["n"] + sr["n"]
+            c0 = n + n_set
+            T = c0 + S
             acts_f = acts.reshape(B * F_, A, d)
             valid = torch.cat(
                 [
-                    torch.ones(B, F_, g0, dtype=torch.bool, device=dev),
-                    b["mask"],
-                    b["eff_mask"],
-                    torch.ones(B, F_, S, dtype=torch.bool, device=dev),
+                    torch.ones(B * F_, g0, dtype=torch.bool, device=dev),
+                    b["mask"].reshape(B * F_, R),
+                    b["eff_mask"].reshape(B * F_, X),
+                    *(st["valid"] for st in sets),
+                    torch.ones(B * F_, S, dtype=torch.bool, device=dev),
                 ],
-                2,
-            ).reshape(B * F_, T)
+                1,
+            )
             eff_xy_clean = torch.where(b["eff_mask"][..., None], b["eff_xy"], 0.0)
             pos = torch.cat(
                 [
-                    torch.zeros(B, F_, g0, 2, device=dev),
-                    rel,
-                    eff_xy_clean,
-                    cen[:, None].expand(-1, F_, -1, -1),
+                    torch.zeros(B * F_, g0, 2, device=dev),
+                    rel.reshape(B * F_, R, 2),
+                    eff_xy_clean.reshape(B * F_, X, 2),
+                    *(st["pos"] for st in sets),
+                    cen.repeat_interleave(F_, 0),
                 ],
-                2,
-            ).reshape(B * F_, T, 2)
+                1,
+            )
+            # order, rally and upgrade tokens have no identity across frames: spatial
+            # only, like effects
             t_mask = (
                 torch.cat(
                     [
                         torch.ones(B, F_, g0, dtype=torch.bool, device=dev),
                         b["mask"],
-                        torch.zeros_like(b["eff_mask"]),
+                        torch.zeros(B, F_, X + n_set, dtype=torch.bool, device=dev),
                         torch.ones(B, F_, S, dtype=torch.bool, device=dev),
                     ],
                     2,
@@ -829,13 +991,7 @@ class PhysicsEncoder(nn.Module):
                 pos,
                 t_mask,
                 loops,
-                (
-                    b["engaged_row"],
-                    b["parent_row"],
-                    b["ord_row"][..., 0],
-                    b["addon_row"],
-                ),
-                b["mask"],
+                self._edges(b, sets, g0, o0, r0, T),
                 b["act_mask"].view(B, F_, 2, K),
                 b["act_xy"],
                 b["act_target"],
@@ -864,8 +1020,9 @@ class PhysicsEncoder(nn.Module):
             out = lambda z: dict(
                 ent=self.norm_e(z[:, g0 : g0 + R]).view(B, F_, R, d),
                 eff=self.norm_eff(z[:, g0 + R : n]).view(B, F_, X, d),
-                cells=self.norm_c(z[:, n:]).view(B, F_, S, d),
+                cells=self.norm_c(z[:, c0:]).view(B, F_, S, d),
                 glob=self.norm_g(z[:, :g0]).view(B, F_, g0, d),
+                **self._set_out(z, sets, (o0, r0, u0), B, F_),
             )
             upd = out(x + dl)
             upd["act"] = self.norm_a(acts_f.view(B, F_, A, d))
@@ -901,28 +1058,49 @@ class PhysicsEncoder(nn.Module):
         if X_tube == 0:
             tube_p = tube_p + (eff.sum() + self.eff_absent_emb.sum()) * 0.0
 
+        tube_sets = [
+            (pack(st["x"]) * st["valid"][..., None].to(dt)).view(B, M, st["n"], dt_dim)
+            for pack, st in zip((self.ord_pack, self.rally_pack, self.upg_pack), sets)
+        ]
+
         n_t = g0 + R + X_tube
-        T_t = n_t + S
+        o0, r0, u0 = n_t, n_t + so["n"], n_t + so["n"] + sr["n"]
+        c0 = n_t + n_set
+        T_t = c0 + S
         x_tube = torch.cat(
-            [tube_p, tube_eff.to(tube_p.dtype), tube_cells.to(tube_p.dtype)],
+            [
+                tube_p,
+                tube_eff.to(tube_p.dtype),
+                *(t.to(tube_p.dtype) for t in tube_sets),
+                tube_cells.to(tube_p.dtype),
+            ],
             2,
         ).reshape(B * M, T_t, dt_dim)
         valid_t = torch.cat(
             [
                 valid_p,
                 valid_eff,
+                *(st["valid"].view(B, M, st["n"]) for st in sets),
                 valid_c,
             ],
             2,
         ).reshape(B * M, T_t)
         pos_t = torch.cat(
-            [pos_p, eff_pos_t, pos_c], 2
+            [
+                pos_p,
+                eff_pos_t,
+                *(st["pos"].view(B, M, st["n"], 2) for st in sets),
+                pos_c,
+            ],
+            2,
         ).reshape(B * M, T_t, 2)
+        # order, rally and upgrade tokens have no identity across tubelets: spatial
+        # only, like effects
         t_mask_t = (
             torch.cat(
                 [
                     valid_p,
-                    torch.zeros(B, M, X_tube, dtype=torch.bool, device=dev),
+                    torch.zeros(B, M, X_tube + n_set, dtype=torch.bool, device=dev),
                     valid_c,
                 ],
                 2,
@@ -997,13 +1175,7 @@ class PhysicsEncoder(nn.Module):
             pos_t,
             t_mask_t,
             loops[:, kf],
-            (
-                b["engaged_row"][:, kf],
-                b["parent_row"][:, kf],
-                b["ord_row"][:, kf, :, 0],
-                b["addon_row"][:, kf],
-            ),
-            b["mask"][:, kf],
+            self._edges(b_st, sets, g0, o0, r0, T_t),
             am_t_2k,
             axy_t,
             atgt_t,
@@ -1043,8 +1215,9 @@ class PhysicsEncoder(nn.Module):
         out_fn = lambda z: dict(
             ent=self.norm_e(z[:, :, g0 : g0 + R]),
             eff=self.norm_eff(z[:, :, g0 + R : n_t]),
-            cells=self.norm_c(z[:, :, n_t:]),
+            cells=self.norm_c(z[:, :, c0:]),
             glob=self.norm_g(z[:, :, :g0]),
+            **self._set_out(z.flatten(0, 1), sets, (o0, r0, u0), B, M),
         )
         upd = out_fn(ut)
         upd["act"] = self.norm_a(a_all.view(B, F_use, A, dt_dim))

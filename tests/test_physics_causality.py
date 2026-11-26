@@ -227,7 +227,21 @@ def check_mode(tubelet):
         ),
         player=lambda c: c["ply_num"][0, t_anc, :, :2].__iadd__(1.0),
     )
-    for name in ("row", "ptr", "map", "player"):
+    # order, rally and upgrade tokens at the anchor frame (batch of one: frame = at // R)
+    R_ = b["mask"].shape[2]
+    sets = dict(
+        order=(b["ord_at"] // R_ == t_anc, "ord_abil_raw", 1),
+        rally=(b["rally_at"] // R_ == t_anc, "rally_xy", 3),
+        upgrade=(b["upg_at"] == t_anc, "upg_id", 1),
+    )
+    for name, (sel, col, dv) in sets.items():
+        if sel.any():
+            all_changes[name] = lambda c, sel=sel, col=col, dv=dv: c[col].__setitem__(
+                sel, c[col][sel] + dv
+            )
+        else:
+            print(f"no {name} tokens at the anchor frame, not checked", flush=True)
+    for name in all_changes:
         c = {k_: v.clone() for k_, v in b.items()}
         all_changes[name](c)
         a, u = enc(c)
@@ -250,7 +264,6 @@ def check_mode(tubelet):
         c["num"][0, t_anc, r] += 5
         c["engaged_row"][0, t_anc, r] = r0
         c["parent_row"][0, t_anc, r] = r0
-        c["ord_row"][0, t_anc, r, 0] = r0
         c["addon_row"][0, t_anc, r] = r0
         a, u = enc(c)
         real = {k_: (clean[k_], a[k_]) for k_ in ("cells", "glob")}
@@ -505,6 +518,13 @@ def check_mode(tubelet):
             b_grad["ord_feat"] = torch.cat(
                 [b_grad["ord_feat"], torch.tensor([[-0.15, 0.25, 0.0, 0.0]], dtype=torch.float32)]
             )
+            # the trunk's order token for it: raw ability, slot, work left, no target, at its issuer
+            b_grad["ord_abil_raw"] = torch.cat([b_grad["ord_abil_raw"], torch.tensor([1])])
+            b_grad["ord_slot9"] = torch.cat([b_grad["ord_slot9"], torch.tensor([1])])
+            b_grad["ord_left"] = torch.cat([b_grad["ord_left"], torch.tensor([1.0])])
+            b_grad["ord_has_tgt"] = torch.cat([b_grad["ord_has_tgt"], torch.tensor([False])])
+            xy_q = torch.stack([b_grad["x"][0, f_s0, r_q], b_grad["y"][0, f_s0, r_q]])
+            b_grad["ord_xy"] = torch.cat([b_grad["ord_xy"], xy_q[None]])
 
         X_add = 12
         pad_eg = lambda t_, val=0: (
